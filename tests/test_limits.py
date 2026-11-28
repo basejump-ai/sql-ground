@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 
-from sql_guardrails import AnalysisError, IssueCode, Schema, Severity
+from sql_guardrails import AnalysisError, IssueCode, Schema, Severity, check
 from sql_guardrails.lineage import Usage, analyze
 from sql_guardrails.security import check_security
 from sql_guardrails.validate import validate
@@ -147,3 +147,49 @@ def test_untraceable_columns_are_warnings_not_errors(sales_schema: Schema) -> No
     assert result.ok
     assert {i.code for i in result.issues} == {IssueCode.UNRESOLVED_COLUMN}
     assert all(i.severity is Severity.WARNING for i in result.issues)
+
+
+# Auto-quoting
+
+
+def test_inference_trusts_the_schema_spelling() -> None:
+    # If the database really stores customerid, this rewrite breaks a query that worked unquoted. The caller
+    # must spell the name as stored or set case_sensitive: false.
+    schema = Schema.from_dict({"tables": {"orders": {"columns": {"CustomerID": "integer"}}}})
+    assert check("SELECT CustomerID FROM orders", "postgres", schema).corrected_sql == (
+        'SELECT "CustomerID" FROM orders'
+    )
+    opted_out = Schema.from_dict({"tables": {"orders": {"columns": {"CustomerID": {"case_sensitive": False}}}}})
+    assert check("SELECT CustomerID FROM orders", "postgres", opted_out).corrected_sql == (
+        "SELECT CustomerID FROM orders"
+    )
+
+
+def test_using_columns_that_need_quotes_stop_the_rewrite() -> None:
+    schema = Schema.from_dict(
+        {"tables": {"a": {"columns": {"CustomerID": "int"}}, "b": {"columns": {"CustomerID": "int"}}}}
+    )
+    result = check("SELECT CustomerID FROM a JOIN b USING (CustomerID)", "postgres", schema)
+    assert result.corrected_sql is None and result.correction_skipped is not None
+
+
+def test_untraceable_reference_with_a_quotable_name_stops_the_rewrite() -> None:
+    schema = Schema.from_dict({"tables": {"Orders": {"columns": {"CustomerID": "int"}}}})
+    # v.CustomerID is a VALUES column, not the schema's, but it cannot be told apart, so nothing is rewritten.
+    sql = "SELECT v.CustomerID FROM (VALUES (1)) AS v(CustomerID) CROSS JOIN Orders"
+    result = check(sql, "postgres", schema)
+    assert result.corrected_sql is None and result.correction_skipped is not None
+
+
+def test_bigquery_backticked_path_is_not_rewritten() -> None:
+    schema = Schema.from_dict(
+        {"databases": {"proj": {"schemas": {"ds": {"tables": {"Orders": {"case_sensitive": True}}}}}}}
+    )
+    result = check("SELECT 1 FROM `proj.ds.orders`", "bigquery", schema)
+    assert result.corrected_sql is None and result.codes() == [IssueCode.IDENTIFIER_CASE]
+    assert check("SELECT 1 FROM proj.ds.orders", "bigquery", schema).corrected_sql == "SELECT 1 FROM proj.ds.`Orders`"
+
+
+def test_schema_names_are_not_quoted() -> None:
+    schema = Schema.from_dict({"schemas": {"App": {"tables": {"Orders": {"columns": {"id": "int"}}}}}})
+    assert check("SELECT id FROM App.Orders", "postgres", schema).corrected_sql == 'SELECT id FROM App."Orders"'

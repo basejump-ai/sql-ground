@@ -140,13 +140,22 @@ def test_identifier_case(
     quoted = f"SELECT {quote_open}Id{quote_close} FROM app.{quote_open}Accounts{quote_close}"
     assert codes(quoted, dialect, schema) == []
 
-    result = validate("SELECT id FROM app.accounts", dialect, schema)
+    result = validate("SELECT id FROM app.accounts", dialect, schema, auto_quote=False)
     expected = [IssueCode.IDENTIFIER_CASE] * (int(flags_unquoted_table) + int(flags_unquoted_column))
     assert result.codes() == expected
+    assert result.corrected_sql is None and result.fixes == [] and result.correction_skipped is None
     if flags_unquoted_column:
         column_issue = result.issues[-1]
         assert column_issue.identifier == "app.Accounts.Id"
         assert column_issue.suggestions == (f"{quote_open}Id{quote_close}",)
+
+    # With auto-quoting (the default) the same names are quoted instead of reported.
+    fixed = validate("SELECT id FROM app.accounts", dialect, schema)
+    assert fixed.issues == [] and fixed.ok
+    column = f"{quote_open}Id{quote_close}" if flags_unquoted_column else "id"
+    table = f"{quote_open}Accounts{quote_close}" if flags_unquoted_table else "accounts"
+    assert fixed.corrected_sql == f"SELECT {column} FROM app.{table}"
+    assert len(fixed.fixes) == len(expected)
 
 
 # Value grounding

@@ -45,6 +45,32 @@ def resolved_spelling(name: str, quoted: bool, dialect: str, is_table: bool) -> 
     return name.lower()
 
 
+def exact_spelling(name: str, case_sensitive: bool | None, dialect: str, is_table: bool) -> bool:
+    """Whether the database only finds this schema identifier when it is spelled exactly as ``name``.
+
+    ``case_sensitive`` is the schema's flag: True and False are the caller's statement and always win. When
+    it is None the answer is inferred from the spelling, only where a folding dialect makes that spelling
+    impossible to have been created without quotes:
+
+    * lower-case folding (Postgres): the name contains an upper-case letter;
+    * upper-case folding (Snowflake): the name mixes upper- and lower-case letters. An all-lower-case name is
+      not taken as evidence, because many tools report Snowflake's case-insensitive names in lower case.
+
+    Dialects that do not fold unquoted names infer nothing, and where the dialect matches this kind of name
+    case-insensitively (see :func:`resolved_spelling`) the answer is always False.
+    """
+    if resolved_spelling(name, False, dialect, is_table) is None:
+        return False
+    if case_sensitive is not None:
+        return case_sensitive
+    strategy = get_dialect(dialect).normalization_strategy
+    if strategy is NormalizationStrategy.LOWERCASE:
+        return name != name.lower()
+    if strategy is NormalizationStrategy.UPPERCASE:
+        return name != name.lower() and name != name.upper()
+    return False
+
+
 def quote(name: str, dialect: Dialect) -> str:
     """Render ``name`` as a quoted identifier in ``dialect``."""
     from sqlglot import exp

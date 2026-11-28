@@ -29,7 +29,7 @@ from sqlglot.schema import MappingSchema
 
 from sql_guardrails._dialects import get_dialect
 from sql_guardrails.errors import AnalysisError
-from sql_guardrails.schema import Schema, Table
+from sql_guardrails.schema import Column, Schema, Table
 
 __all__ = [
     "PREDICATE_USAGES",
@@ -38,8 +38,10 @@ __all__ = [
     "Predicate",
     "QueryLineage",
     "SourceColumn",
+    "SpellingTarget",
     "TableReference",
     "Usage",
+    "WrittenIdentifier",
     "analyze",
 ]
 
@@ -50,6 +52,7 @@ LiteralValue = str | int | float | bool | None
 _ORIGINAL = "sql_guardrails_original"
 _TABLE_INDEX = "sql_guardrails_table"
 _WRITTEN_QUALIFIED = "sql_guardrails_qualified"
+_COLUMN_LIST = "sql_guardrails_column_list"
 
 
 class Usage(str, Enum):
@@ -245,6 +248,42 @@ class ColumnReference:
         return self.unresolved is None
 
 
+@dataclass(frozen=True)
+class SpellingTarget:
+    """A table or column name, as written in the query, that names a schema identifier.
+
+    Used by auto-quoting to decide which names to rewrite. ``start`` and ``end`` are offsets into
+    ``QueryLineage.sql`` (``end`` exclusive) of the name token as written, including any quotes.
+
+    Attributes:
+        start, end: Where the token is.
+        name: The name as written, without quotes.
+        quoted: The name was written quoted.
+        table: The schema table the name refers to, or whose column it refers to.
+        column: The schema column, for a column name; None for a table name or a table name used as a
+            column qualifier (``orders.id``).
+        location: The clause, as a SQL keyword (``FROM`` for table names).
+    """
+
+    start: int
+    end: int
+    name: str
+    quoted: bool
+    table: Table
+    column: Column | None
+    location: str
+
+
+@dataclass(frozen=True)
+class WrittenIdentifier:
+    """A table or column name token as written, by offset into the SQL (``end`` exclusive)."""
+
+    start: int
+    end: int
+    name: str
+    quoted: bool
+
+
 @dataclass
 class QueryLineage:
     """The result of :func:`analyze`."""
@@ -255,6 +294,11 @@ class QueryLineage:
     columns: list[ColumnReference]
     stars: list[str]
     """``*`` projections that could not be expanded (no schema, or the table is not in it)."""
+    spelling_targets: list[SpellingTarget] = field(default_factory=list, repr=False)
+    """Every name token that resolves to a schema table or column (empty without a schema)."""
+    untracked_identifiers: list[WrittenIdentifier] = field(default_factory=list, repr=False)
+    """Table and column name tokens whose meaning the analysis could not follow, for example the columns
+    of a ``JOIN ... USING`` list, which sqlglot rewrites into new expressions."""
 
     def filters(self) -> list[ColumnReference]:
         """Column references compared in a WHERE, HAVING, JOIN or QUALIFY predicate."""
@@ -294,6 +338,8 @@ def _fold_identifiers(tree: exp.Expr) -> None:
     original spelling in the node's meta."""
     for column in tree.find_all(exp.Column):
         column.meta[_WRITTEN_QUALIFIED] = column.args.get("table") is not None
+    for alias in tree.find_all(exp.TableAlias):
+        alias.meta[_COLUMN_LIST] = bool(alias.columns)
     for identifier in tree.find_all(exp.Identifier):
         identifier.meta[_ORIGINAL] = (identifier.name, bool(identifier.quoted))
         identifier.set("this", identifier.name.casefold())
@@ -730,8 +776,168 @@ def _resolve_unqualified(
     return None, "not_found", names, True
 
 
+# Spelling targets
+
+_CLAUSE_KEYWORDS = {
+    Usage.PROJECTION: "SELECT",
+    Usage.WHERE: "WHERE",
+    Usage.HAVING: "HAVING",
+    Usage.JOIN: "JOIN",
+    Usage.GROUP_BY: "GROUP BY",
+    Usage.ORDER_BY: "ORDER BY",
+    Usage.QUALIFY: "QUALIFY",
+    Usage.OTHER: "OTHER",
+}
+
+_Span = tuple[int, int]
+
+
+def _span(identifier: Any) -> _Span | None:
+    """Where the token of an identifier is in the original SQL, if the parser recorded it."""
+    if isinstance(identifier, exp.Identifier):
+        start, end = identifier.meta.get("start"), identifier.meta.get("end")
+        if isinstance(start, int) and isinstance(end, int):
+            return start, end + 1
+    return None
+
+
+def _is_name_token(identifier: exp.Identifier) -> bool:
+    """True for identifiers that name a table or column (not aliases, CTE names or function names)."""
+    parent = identifier.parent
+    if isinstance(parent, exp.Column):
+        return identifier.arg_key in ("this", "table")
+    if isinstance(parent, exp.Table):
+        return identifier.arg_key == "this"
+    return isinstance(parent, exp.Join) and identifier.arg_key == "using"
+
+
+def _written_identifiers(tree: exp.Expr) -> dict[_Span, WrittenIdentifier]:
+    found: dict[_Span, WrittenIdentifier] = {}
+    for identifier in tree.find_all(exp.Identifier):
+        span = _span(identifier)
+        original = _original(identifier)
+        if span is not None and original is not None and _is_name_token(identifier):
+            found[span] = WrittenIdentifier(span[0], span[1], original[0], original[1])
+    return found
+
+
+def _target(identifier: Any, table: Table, column: Column | None, location: str) -> SpellingTarget | None:
+    span = _span(identifier)
+    original = _original(identifier)
+    if span is None or original is None:
+        return None
+    return SpellingTarget(span[0], span[1], original[0], original[1], table, column, location)
+
+
+def _table_targets(tree: exp.Expr, context: _Context) -> tuple[list[SpellingTarget], set[_Span]]:
+    """Targets for table names and for table names used as column qualifiers, found before qualify, which
+    replaces some of them (``orders.*`` is expanded, for example). Also returns the qualifier tokens that were
+    followed, whether or not they are targets."""
+    targets: list[SpellingTarget] = []
+    followed: set[_Span] = set()
+    for node in tree.find_all(exp.Table):
+        reference = context.table_reference(node)
+        if reference is not None and reference.table is not None:
+            target = _target(node.this, reference.table, None, "FROM")
+            if target is not None:
+                targets.append(target)
+    try:
+        root = build_scope(tree)
+    except (sqlglot_errors.SqlglotError, ValueError, KeyError) as e:
+        logger.debug("Scopes could not be built before qualify: %s", e)
+        return targets, followed
+    if root is None:
+        return targets, followed
+    for scope in root.traverse():
+        for column in find_all_in_scope(scope.expression, exp.Column):
+            qualifier = column.args.get("table")
+            span = _span(qualifier)
+            if span is None:
+                continue
+            source = _find_source(scope, column.table)
+            if source is None:
+                continue
+            followed.add(span)
+            if isinstance(source, exp.Table) and source.args.get("alias") is None:
+                reference = context.table_reference(source)
+                if reference is not None and reference.table is not None:
+                    target = _target(qualifier, reference.table, None, _CLAUSE_KEYWORDS[_usage(column, scope)])
+                    if target is not None:
+                        targets.append(target)
+    return targets, followed
+
+
+def _schema_column(source: Any, name: str, context: _Context, depth: int = 0) -> tuple[Table, Column] | None:
+    """The schema column whose stored name a reference to output column ``name`` of ``source`` must match:
+    the column itself for a table, or, for a CTE or subquery, the column its output passes through unchanged
+    and unrenamed. None when the name is defined by the query (an alias or a column list) or unknown."""
+    if isinstance(source, exp.Table):
+        reference = context.table_reference(source)
+        table = reference.table if reference is not None else None
+        column = table.column(name) if table is not None else None
+        return (table, column) if table is not None and column is not None else None
+    if not isinstance(source, Scope) or depth > 100:
+        return None
+    expression = source.expression
+    alias = expression.parent.args.get("alias") if isinstance(expression.parent, (exp.CTE, exp.Subquery)) else None
+    if isinstance(alias, exp.TableAlias) and alias.meta.get(_COLUMN_LIST):
+        return None
+    if isinstance(expression, exp.SetOperation):
+        branches = source.set_operation_scopes
+        return _schema_column(branches[0], name, context, depth + 1) if branches else None
+    if not isinstance(expression, exp.Select):
+        return None
+    for projection in expression.selects:
+        if projection.alias_or_name != name:
+            continue
+        inner = projection
+        if isinstance(projection, exp.Alias):
+            if _span(projection.args.get("alias")) is not None:
+                return None  # renamed in the query
+            inner = projection.this
+        if not isinstance(inner, exp.Column) or isinstance(inner.this, exp.Star) or inner.name != name:
+            return None
+        if not inner.table:
+            return None
+        return _schema_column(_find_source(source, inner.table), inner.name, context, depth + 1)
+    return None
+
+
+def _column_target(column: exp.Column, scope: Scope, context: _Context) -> SpellingTarget | None:
+    if not column.table or _span(column.this) is None:
+        return None
+    found = _schema_column(_find_source(scope, column.table), column.name, context)
+    if found is None:
+        return None
+    return _target(column.this, found[0], found[1], _CLAUSE_KEYWORDS[_usage(column, scope)])
+
+
+def _alias_tables(tree: exp.Expr) -> None:
+    """Give every unaliased table an alias equal to its folded name, as qualify would, but folded like every
+    written identifier. qualify's own aliases are normalised for the dialect, so in dialects that upper-case
+    unquoted names (Snowflake) a written ``orders.id`` or ``orders.*`` would not match them."""
+    for node in tree.find_all(exp.Table):
+        if isinstance(node.this, exp.Identifier) and node.args.get("alias") is None:
+            node.set("alias", exp.TableAlias(this=exp.to_identifier(node.name, quoted=True)))
+
+
+def _fold_generated_aliases(tree: exp.Expr) -> None:
+    """Fold the table aliases qualify generated, and the qualifiers it pointed at them, like every written
+    identifier. Otherwise dialects that upper-case unquoted names (Snowflake) give a generated alias
+    ``ORDERS`` that a written ``orders.id`` no longer matches."""
+    for identifier in tree.find_all(exp.Identifier):
+        if _original(identifier) is not None:
+            continue
+        parent = identifier.parent
+        if (isinstance(parent, exp.TableAlias) and isinstance(parent.parent, exp.Table)) or (
+            isinstance(parent, exp.Column) and identifier.arg_key == "table"
+        ):
+            identifier.set("this", identifier.name.casefold())
+            identifier.set("quoted", True)
+
+
 def _qualify(tree: exp.Expr, dialect: str, mapping: MappingSchema, qualify_columns: bool) -> exp.Expr:
-    return qualify(
+    qualified = qualify(
         tree,
         dialect=dialect,
         schema=mapping,
@@ -740,6 +946,8 @@ def _qualify(tree: exp.Expr, dialect: str, mapping: MappingSchema, qualify_colum
         quote_identifiers=False,
         identify=False,
     )
+    _fold_generated_aliases(qualified)
+    return qualified
 
 
 def analyze(sql: str, dialect: str, schema: Schema | None = None) -> QueryLineage:
@@ -760,6 +968,13 @@ def analyze(sql: str, dialect: str, schema: Schema | None = None) -> QueryLineag
     _fold_identifiers(tree)
     tables = _collect_tables(tree, schema, dialect)
     mapping = _mapping_schema(schema, dialect)
+    context = _Context(dialect, schema, mapping, tables)
+    written = _written_identifiers(tree)
+    targets: list[SpellingTarget] = []
+    followed: set[_Span] = set()
+    if schema is not None:
+        targets, followed = _table_targets(tree, context)
+    _alias_tables(tree)
     try:
         tree = _qualify(tree.copy(), dialect, mapping, qualify_columns=True)
     except (sqlglot_errors.SqlglotError, ValueError, KeyError) as first_error:
@@ -774,7 +989,6 @@ def analyze(sql: str, dialect: str, schema: Schema | None = None) -> QueryLineag
     if root is None:
         raise AnalysisError("The query could not be analysed: sqlglot found no query scope.")
 
-    context = _Context(dialect, schema, mapping, tables)
     references: list[ColumnReference] = []
     stars: list[str] = []
     for scope in root.traverse():
@@ -790,7 +1004,21 @@ def analyze(sql: str, dialect: str, schema: Schema | None = None) -> QueryLineag
             reference = _reference(column, scope, context)
             if reference is not None:
                 references.append(reference)
-    return QueryLineage(sql=sql, dialect=dialect, tables=tables, columns=references, stars=stars)
+                if schema is not None and reference.resolved:
+                    target = _column_target(column, scope, context)
+                    if target is not None:
+                        targets.append(target)
+    seen = {span for span in map(_span, tree.find_all(exp.Identifier)) if span is not None}
+    untracked = [identifier for span, identifier in written.items() if span not in seen and span not in followed]
+    return QueryLineage(
+        sql=sql,
+        dialect=dialect,
+        tables=tables,
+        columns=references,
+        stars=stars,
+        spelling_targets=targets,
+        untracked_identifiers=sorted(untracked, key=lambda identifier: identifier.start),
+    )
 
 
 def _reference(column: exp.Column, scope: Scope, context: _Context) -> ColumnReference | None:
