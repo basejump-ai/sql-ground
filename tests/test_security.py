@@ -160,6 +160,21 @@ def test_issue_codes(sql: str, code: IssueCode) -> None:
     assert result.codes() == [code]
 
 
+@pytest.mark.parametrize(
+    ("sql", "dialect"),
+    [
+        ("PRAGMA table_info(t)", "sqlite"),
+        ("PRAGMA version", "duckdb"),
+        ("KILL 12", "mysql"),
+        ("PUT file:///tmp/x @stage", "snowflake"),
+        ("GET @stage file:///tmp", "snowflake"),
+        ("CALL p()", "snowflake"),
+    ],
+)
+def test_dialect_specific_commands_are_rejected(sql: str, dialect: str) -> None:
+    assert check_security(sql, dialect).codes() == [IssueCode.NOT_A_QUERY]
+
+
 def test_parse_error_is_rejected_not_passed() -> None:
     with pytest.raises(ReadOnlySQLError) as exc_info:
         ensure_read_only("SELECT (1", "postgres")

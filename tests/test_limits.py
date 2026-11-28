@@ -6,7 +6,9 @@ section of the README along with the test.
 
 from __future__ import annotations
 
-from sql_guardrails import IssueCode, Schema, Severity
+import pytest
+
+from sql_guardrails import AnalysisError, IssueCode, Schema, Severity
 from sql_guardrails.lineage import Usage, analyze
 from sql_guardrails.security import check_security
 from sql_guardrails.validate import validate
@@ -40,6 +42,8 @@ def test_bigquery_requires_distinct_or_all_on_set_operations() -> None:
     # Bare UNION is not valid BigQuery, so it fails closed in both modules.
     assert check_security("SELECT 1 UNION SELECT 2", "bigquery").codes() == [IssueCode.PARSE_ERROR]
     assert check_security("SELECT 1 UNION DISTINCT SELECT 2", "bigquery").ok
+    with pytest.raises(AnalysisError):
+        analyze("SELECT 1 UNION SELECT 2", "bigquery")
 
 
 # Lineage
