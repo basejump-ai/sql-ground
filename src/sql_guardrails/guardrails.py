@@ -10,7 +10,15 @@ from sql_guardrails.issues import CheckResult
 from sql_guardrails.lineage import analyze
 from sql_guardrails.schema import Schema
 from sql_guardrails.security import Policy, ReadOnlyPolicy, check_security
-from sql_guardrails.validate import ValueLookup, ValueSearch, star_issues, validate
+from sql_guardrails.validate import (
+    TOO_LONG_SKIPPED,
+    ValueLookup,
+    ValueSearch,
+    check_max_query_length,
+    query_length_issues,
+    star_issues,
+    validate,
+)
 
 __all__ = ["Guardrails", "check"]
 
@@ -39,6 +47,7 @@ class Guardrails:
         value_search: ValueSearch | None = None,
         reject_star: bool = False,
         auto_quote: bool = True,
+        max_query_length: int | None = None,
     ):
         """
         Args:
@@ -56,8 +65,12 @@ class Guardrails:
             reject_star: Report every ``*`` in a select list as an error.
             auto_quote: Return the query with names that must be spelled exactly quoted, in
                 ``CheckResult.corrected_sql``, instead of reporting them.
+            max_query_length: The most characters a query may have. A longer query is reported as a
+                ``query_too_long`` error and is not parsed or checked further. None, the default, means no
+                limit.
         """
         get_dialect(dialect)
+        check_max_query_length(max_query_length)
         if value_lookup is not None and value_search is not None:
             raise ValueError("Give value_lookup or value_search, not both.")
         self.dialect = dialect
@@ -66,6 +79,7 @@ class Guardrails:
         self.value_search = value_search
         self.reject_star = reject_star
         self.auto_quote = auto_quote
+        self.max_query_length = max_query_length
         self.policies: list[Policy] = (
             list(policies) if policies is not None else [ReadOnlyPolicy(extra_denied_functions=extra_denied_functions)]
         )
@@ -75,8 +89,17 @@ class Guardrails:
     def check(self, sql: str) -> CheckResult:
         """Check one query. Validation runs only when every security policy passes.
 
+        With ``max_query_length`` set, a query over the limit is rejected first, before anything parses it, and
+        the result holds only that error.
+
         With auto-quoting on, ``corrected_sql`` holds the query to run. It passes the same security policies.
         """
+        too_long = query_length_issues(sql, self.max_query_length)
+        if too_long:
+            result = CheckResult(sql=sql, dialect=self.dialect, issues=too_long)
+            if self.auto_quote:
+                result.correction_skipped = TOO_LONG_SKIPPED
+            return result
         result = check_security(sql, self.dialect, self.policies)
         if not result.ok:
             if self.auto_quote:
@@ -136,6 +159,7 @@ def check(
     value_search: ValueSearch | None = None,
     reject_star: bool = False,
     auto_quote: bool = True,
+    max_query_length: int | None = None,
 ) -> CheckResult:
     """Check one query: security first, then (with a schema) validation. See :class:`Guardrails`."""
     return Guardrails(
@@ -149,4 +173,5 @@ def check(
         value_search=value_search,
         reject_star=reject_star,
         auto_quote=auto_quote,
+        max_query_length=max_query_length,
     ).check(sql)

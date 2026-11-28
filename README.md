@@ -123,6 +123,7 @@ The SQL query has 1 problem. Fix every one and write the whole query again.
 | `check_values` | `True` | Ground string literals against known values. |
 | `value_lookup` | `None` | `(column) -> values`: all distinct values of a column the schema lists none for. |
 | `value_search` | `None` | `(column, predicate) -> values`: the values that could match a predicate's literals. Give this or `value_lookup`, not both. |
+| `max_query_length` | `None` | Reject a query longer than this many characters with a `query_too_long` error, before it is parsed. Off by default. See [Limiting query length](#limiting-query-length). |
 | `max_listed_values` | `50` | The most values (or star columns) quoted back in one message. |
 | `extra_denied_functions` | `()` | Functions added to the read-only denylist. |
 | `policies` | `[ReadOnlyPolicy()]` | Replace the security policies. |
@@ -294,13 +295,14 @@ The SQL query has 4 problems. Fix every one and write the whole query again.
 While a table is unknown, columns that might belong to it are not reported, to keep the feedback focused.
 
 `validate(sql, dialect, schema, *, value_lookup=None, value_search=None, check_values=True,
-max_listed_values=50, reject_star=False, auto_quote=True)` returns a `CheckResult`. Each `Issue` has a `code`, a `message` written for the LLM, a `severity` (`error` or
+max_listed_values=50, reject_star=False, auto_quote=True, max_query_length=None)` returns a `CheckResult`. Each `Issue` has a `code`, a `message` written for the LLM, a `severity` (`error` or
 `warning`; only errors make `ok` false), an `identifier`, a `location` (`SELECT`, `WHERE`, `JOIN`, `FROM`, ...)
 and `suggestions`. A query that cannot be parsed or analysed gives an `unanalysable` error: it is never passed
 silently.
 
 | Code | Severity | Meaning |
 | --- | --- | --- |
+| `query_too_long` | error | The query has more characters than `max_query_length` (only when it is set); no other check runs |
 | `unanalysable` | error | The SQL could not be parsed or analysed |
 | `unknown_table` / `ambiguous_table` | error | No table, or several tables, match the name |
 | `unknown_column` / `ambiguous_column` | error | No source, or several sources, have the column |
@@ -566,6 +568,30 @@ still depends on the table definition), in the main query, CTEs, derived tables,
 scalar and `IN` subqueries. What does not: `COUNT(*)` and any other star that is a function argument, and the
 select list of an `EXISTS` subquery, which only tests whether a row exists (a CTE or derived table inside the
 `EXISTS` still counts).
+
+## Limiting query length
+
+Off by default: with `max_query_length=None` no query is rejected for its length. With
+`max_query_length=4000`, a query of more than 4000 characters is a `query_too_long` error telling the model to
+write a shorter one. It works with and without a schema, from `check()`, `Guardrails` and `validate_sql()`.
+
+```python
+from sql_guardrails import check
+
+result = check("SELECT id FROM orders WHERE region = 'CA'", "postgres", max_query_length=20)
+print(result.feedback())
+```
+
+```text
+The SQL query has 1 problem. Fix every one and write the whole query again.
+- The query is 41 characters long. Queries longer than 20 characters are not allowed: write a shorter query.
+```
+
+The length is `len(sql)`: characters of the string as given, including whitespace and comments. It is not a
+count of bytes or of tokens. A query of exactly `max_query_length` characters passes. The check runs first and
+the query is never handed to the SQL parser when it is over the limit, so `query_too_long` is the only issue in
+the result, with no lineage and no `corrected_sql`. `max_query_length` must be a positive integer or `None`;
+anything else raises `ValueError`.
 
 ## Schema format
 
