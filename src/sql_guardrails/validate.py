@@ -163,6 +163,7 @@ def _did_you_mean(suggestions: Sequence[str]) -> str:
 
 def _table_issues(lineage: QueryLineage, schema: Schema, dialect: Any) -> list[Issue]:
     issues = []
+    dialect_name = lineage.dialect
     qualified = [table.qualified_name for table in schema.tables]
     for ref in lineage.tables:
         if not ref.matches:
@@ -196,7 +197,7 @@ def _table_issues(lineage: QueryLineage, schema: Schema, dialect: Any) -> list[I
         else:
             table = ref.matches[0]
             if table.case_sensitive:
-                spelled = resolved_spelling(ref.name, ref.quoted, dialect, is_table=True)
+                spelled = resolved_spelling(ref.name, ref.quoted, dialect_name, is_table=True)
                 if spelled is not None and spelled != table.name:
                     written = quote(table.name, dialect)
                     issues.append(
@@ -236,6 +237,7 @@ def _where(reference: ColumnReference) -> str:
 
 def _column_issues(lineage: QueryLineage, dialect: Any, has_unknown_tables: bool) -> list[Issue]:
     issues = []
+    dialect_name = lineage.dialect
     for ref in lineage.columns:
         location = _location(ref)
         clause = _where(ref)
@@ -282,7 +284,7 @@ def _column_issues(lineage: QueryLineage, dialect: Any, has_unknown_tables: bool
         elif ref.table is not None and ref.table.table is not None:
             column = ref.table.table.column(ref.name)
             if column is not None and column.case_sensitive:
-                spelled = resolved_spelling(ref.name, ref.quoted, dialect, is_table=False)
+                spelled = resolved_spelling(ref.name, ref.quoted, dialect_name, is_table=False)
                 if spelled is not None and spelled != column.name:
                     written = quote(column.name, dialect)
                     identifier = f"{ref.table.table.qualified_name}.{column.name}"

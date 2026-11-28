@@ -1,0 +1,37 @@
+version: 1
+default_schema: sales
+schemas:
+  sales:
+    tables:
+      orders:
+        columns:
+          id: integer
+          customer_id: integer
+          region:
+            type: varchar(2)
+            values: [CA, TX, NY]
+          status:
+            type: text
+            values: [open, shipped, cancelled]
+            description: Order lifecycle state
+          amount: numeric(10, 2)
+      customers:
+        columns:
+          id: integer
+          name: text
+          State:
+            type: text
+            case_sensitive: true
+tables:
+  audit_log:
+    columns:
+      event: text
+databases:
+  warehouse:
+    schemas:
+      finance:
+        tables:
+          invoices:
+            case_sensitive: true
+            columns:
+              invoice_id: integer

@@ -109,6 +109,13 @@ DEFAULT_DENIED_FUNCTIONS: frozenset[str] = frozenset(
         "lo_create",
         "lo_from_bytea",
         "lo_put",
+        # Postgres: read the server's file system
+        "pg_read_file",
+        "pg_read_binary_file",
+        "pg_ls_dir",
+        "pg_stat_file",
+        # MySQL: read a file on the server
+        "load_file",
         # Snowflake: cancel or abort other work
         "system$cancel_all_queries",
         "system$cancel_query",

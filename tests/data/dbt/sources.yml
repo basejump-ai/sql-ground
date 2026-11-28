@@ -1,0 +1,16 @@
+version: 2
+
+sources:
+  - name: raw_shop
+    schema: raw
+    database: lake
+    tables:
+      - name: orders
+        identifier: raw_orders
+        columns:
+          - name: id
+          - name: state
+            tests:
+              - accepted_values:
+                  values: ['CA', 'TX']
+      - name: payments

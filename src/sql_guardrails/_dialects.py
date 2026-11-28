@@ -20,13 +20,20 @@ def get_dialect(dialect: str) -> Dialect:
         raise UnsupportedDialectError(f"Unknown sqlglot dialect {dialect!r}.") from e
 
 
-def resolved_spelling(name: str, quoted: bool, dialect: Dialect, is_table: bool) -> str | None:
+# Dialects whose column names are case-insensitive even though sqlglot treats their identifiers as
+# case-sensitive (MySQL table names can be case-sensitive, depending on lower_case_table_names; columns never are).
+CASE_INSENSITIVE_COLUMN_DIALECTS = frozenset({"mysql"})
+
+
+def resolved_spelling(name: str, quoted: bool, dialect: str, is_table: bool) -> str | None:
     """Return the name the database looks up for an identifier written as ``name``.
 
     Returns None when the dialect matches this kind of identifier case-insensitively, in which case
     spelling never matters.
     """
-    strategy = dialect.normalization_strategy
+    if not is_table and dialect in CASE_INSENSITIVE_COLUMN_DIALECTS:
+        return None
+    strategy = get_dialect(dialect).normalization_strategy
     if strategy is NormalizationStrategy.CASE_INSENSITIVE:
         return None
     if strategy is NormalizationStrategy.CASE_INSENSITIVE_EXCEPT_TABLES:

@@ -1,0 +1,29 @@
+version: 2
+
+models:
+  - name: stg_orders
+    description: One row per order
+    columns:
+      - name: order_id
+        data_type: integer
+        tests:
+          - unique
+          - not_null
+      - name: status
+        data_type: varchar
+        tests:
+          - accepted_values:
+              values: ['placed', 'shipped', 'completed', 'returned']
+      - name: payment_method
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['credit_card', 'coupon', 'bank_transfer']
+      - name: amount
+  - name: dim_customers
+    config:
+      alias: customers
+    columns:
+      - name: customer_id
+      - name: "Region"
+        quote: true

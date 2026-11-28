@@ -49,6 +49,7 @@ LiteralValue = str | int | float | bool | None
 
 _ORIGINAL = "sql_guardrails_original"
 _TABLE_INDEX = "sql_guardrails_table"
+_WRITTEN_QUALIFIED = "sql_guardrails_qualified"
 
 
 class Usage(str, Enum):
@@ -291,6 +292,8 @@ def _parse_query(sql: str, dialect: str) -> exp.Expr:
 def _fold_identifiers(tree: exp.Expr) -> None:
     """Quote and case-fold every identifier so names resolve the same way in every dialect, keeping the
     original spelling in the node's meta."""
+    for column in tree.find_all(exp.Column):
+        column.meta[_WRITTEN_QUALIFIED] = column.args.get("table") is not None
     for identifier in tree.find_all(exp.Identifier):
         identifier.meta[_ORIGINAL] = (identifier.name, bool(identifier.quoted))
         identifier.set("this", identifier.name.casefold())
@@ -318,7 +321,7 @@ def _restore(node: exp.Expr, dialect: str) -> str:
     """Render a node of the normalised tree as the user wrote it."""
     copy = node.copy()
     for column in list(copy.find_all(exp.Column)):
-        if column.args.get("table") is not None and _original(column.args["table"]) is None:
+        if column.args.get("table") is not None and not column.meta.get(_WRITTEN_QUALIFIED):
             # Qualifiers added by qualify were not written by the user.
             for part in ("table", "db", "catalog"):
                 column.set(part, None)
@@ -422,14 +425,28 @@ def _projection_names(scope: Scope) -> set[str]:
     return set()
 
 
+def _alias_names(scope: Scope) -> set[str]:
+    """Names of projections that rename something other than a same-named column."""
+    names = set()
+    expression = scope.expression
+    if isinstance(expression, (exp.Select, exp.SetOperation)):
+        for select in expression.selects:
+            inner = select.this if isinstance(select, exp.Alias) else select
+            if not (isinstance(inner, exp.Column) and inner.name == select.alias_or_name):
+                names.add(select.alias_or_name)
+    return names
+
+
 def _scope_has_unexpanded_star(scope: Scope) -> bool:
+    """True when the scope's output columns are not all known: an unexpanded ``*``, or a source that is not a
+    query (VALUES, UNNEST, table functions)."""
     expression = scope.expression
     if isinstance(expression, (exp.Select, exp.SetOperation)):
         return any(
             isinstance(select, exp.Star) or (isinstance(select, exp.Column) and isinstance(select.this, exp.Star))
             for select in expression.selects
         )
-    return False
+    return True
 
 
 # Predicates
@@ -588,6 +605,10 @@ def _is_direct_step(node: Node) -> bool:
     return isinstance(expression, _VALUE_PRESERVING_AGGREGATES) and isinstance(expression.this, exp.Column)
 
 
+def _is_star_leaf(node: Node) -> bool:
+    return not node.downstream and (node.name == "*" or node.name.endswith(".*"))
+
+
 def _trace(column_name: str, scope: Scope, context: _Context) -> tuple[list[SourceColumn], bool]:
     """Trace output column ``column_name`` of ``scope`` to physical columns. Returns the sources and whether
     every path could be followed to a physical table."""
@@ -609,7 +630,13 @@ def _trace(column_name: str, scope: Scope, context: _Context) -> tuple[list[Sour
         seen.add(key)
         if node.downstream:
             step_direct = direct and _is_direct_step(node)
+            star_tables = [c for c in node.downstream if _is_star_leaf(c)]
+            if len(star_tables) > 1:
+                # A * over several tables: without their columns, it is unknown which one has this column.
+                complete = False
             for child in node.downstream:
+                if len(star_tables) > 1 and child in star_tables:
+                    continue
                 walk(child, node, step_direct)
             return
         if not isinstance(node.source, exp.Table):
@@ -675,8 +702,14 @@ def _source_has(source: Any, name: str, context: _Context) -> bool | None:
     return None
 
 
-def _resolve_unqualified(column: exp.Column, scope: Scope, context: _Context) -> tuple[str | None, str, list[str]]:
-    """Find the source alias for an unqualified column. Returns (alias, reason, candidates)."""
+def _resolve_unqualified(
+    column: exp.Column, scope: Scope, context: _Context
+) -> tuple[str | None, str, list[str], bool]:
+    """Find the source alias for an unqualified column.
+
+    Returns (alias, reason, candidates, certain). ``certain`` is False when the alias was chosen only because it
+    is the sole source and its columns are unknown.
+    """
     name = column.name
     current: Scope | None = scope
     while current is not None:
@@ -685,16 +718,16 @@ def _resolve_unqualified(column: exp.Column, scope: Scope, context: _Context) ->
             has = {alias: _source_has(source, name, context) for alias, source in sources.items()}
             matches = [alias for alias, found in has.items() if found]
             if len(matches) == 1:
-                return matches[0], "", []
+                return matches[0], "", [], True
             if len(matches) > 1:
-                return None, "ambiguous", matches
+                return None, "ambiguous", matches, True
             if len(sources) == 1 and next(iter(has.values())) is None:
-                return next(iter(sources)), "", []
+                return next(iter(sources)), "", [], False
             if any(found is None for found in has.values()):
-                return None, "untraceable", []
+                return None, "untraceable", [], False
         current = current.parent
     names, _ = _available_names(_selected_sources(scope), context)
-    return None, "not_found", names
+    return None, "not_found", names, True
 
 
 def _qualify(tree: exp.Expr, dialect: str, mapping: MappingSchema, qualify_columns: bool) -> exp.Expr:
@@ -765,7 +798,7 @@ def _reference(column: exp.Column, scope: Scope, context: _Context) -> ColumnRef
     refers_to_alias = (
         not column.table
         and usage in (Usage.ORDER_BY, Usage.GROUP_BY, Usage.HAVING, Usage.QUALIFY)
-        and column.name in _projection_names(scope)
+        and column.name in _alias_names(scope)
     )
     if refers_to_alias and usage is Usage.ORDER_BY:
         return None  # ORDER BY names an output column; its sources are recorded at the projection
@@ -778,11 +811,13 @@ def _reference(column: exp.Column, scope: Scope, context: _Context) -> ColumnRef
         return ColumnReference(name=name, sql=sql, usage=usage, predicate=predicate, quoted=quoted, **extra)
 
     if not column.table:
-        alias, reason, candidates = _resolve_unqualified(column, scope, context)
-        if alias is None and refers_to_alias:
-            return None  # not an input column, so it names an output column
+        alias, reason, candidates, certain = _resolve_unqualified(column, scope, context)
+        if refers_to_alias and (alias is None or not certain):
+            return None  # not known to be an input column, so it names an output column
         if alias is None:
-            return build(unresolved=reason, candidates=tuple(candidates))
+            only = list(_selected_sources(scope).values())
+            table_ref = context.table_reference(only[0]) if len(only) == 1 and isinstance(only[0], exp.Table) else None
+            return build(unresolved=reason, candidates=tuple(candidates), table=table_ref)
         column.set("table", exp.to_identifier(alias, quoted=True))
 
     source = _find_source(scope, column.table)

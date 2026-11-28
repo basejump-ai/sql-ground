@@ -88,6 +88,8 @@ REJECTED = {
     "mysql_executable_comment": "SELECT 1 /*! INTO OUTFILE '/tmp/x' */",
     "function_that_runs_sql": "SELECT * FROM OPENQUERY(srv, 'DELETE FROM t')",
     "function_with_side_effects": "SELECT setval('sales.seq', 1)",
+    "function_that_reads_server_files": "SELECT pg_read_file('/etc/passwd')",
+    "mysql_load_file": "SELECT LOAD_FILE('/etc/passwd')",
     "unparseable": "SELEC id FRM sales.customers",
 }
 
