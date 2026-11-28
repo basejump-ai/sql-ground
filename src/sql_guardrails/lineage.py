@@ -811,6 +811,15 @@ def _is_name_token(identifier: exp.Identifier) -> bool:
     return isinstance(parent, exp.Join) and identifier.arg_key == "using"
 
 
+def _using_identifiers(tree: exp.Expr) -> list[exp.Identifier]:
+    return [
+        identifier
+        for join in tree.find_all(exp.Join)
+        for identifier in join.args.get("using") or []
+        if isinstance(identifier, exp.Identifier)
+    ]
+
+
 def _written_identifiers(tree: exp.Expr) -> dict[_Span, WrittenIdentifier]:
     found: dict[_Span, WrittenIdentifier] = {}
     for identifier in tree.find_all(exp.Identifier):
@@ -953,6 +962,8 @@ def analyze(sql: str, dialect: str, schema: Schema | None = None) -> QueryLineag
     mapping = _mapping_schema(schema, dialect)
     context = _Context(dialect, schema, mapping, tables)
     written = _written_identifiers(tree)
+    # JOIN ... USING names are never rewritten, so they count as untracked even where qualify keeps them.
+    using = {span for span in map(_span, _using_identifiers(tree)) if span is not None}
     targets: list[SpellingTarget] = []
     followed: set[_Span] = set()
     if schema is not None:
@@ -992,7 +1003,11 @@ def analyze(sql: str, dialect: str, schema: Schema | None = None) -> QueryLineag
                     if target is not None:
                         targets.append(target)
     seen = {span for span in map(_span, tree.find_all(exp.Identifier)) if span is not None}
-    untracked = [identifier for span, identifier in written.items() if span not in seen and span not in followed]
+    untracked = [
+        identifier
+        for span, identifier in written.items()
+        if span in using or (span not in seen and span not in followed)
+    ]
     return QueryLineage(
         sql=sql,
         dialect=dialect,

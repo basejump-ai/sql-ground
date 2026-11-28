@@ -402,3 +402,13 @@ def test_quote_identifiers_on_a_lineage() -> None:
     lineage = analyze("SELECT CustomerID FROM Orders", "postgres", SCHEMA)
     quoted = quote_identifiers(lineage, SCHEMA)
     assert quoted.sql == 'SELECT "CustomerID" FROM "Orders"' and len(quoted.fixes) == 2 and quoted.skipped is None
+
+
+def test_using_column_is_never_left_unquoted_when_only_one_side_has_it() -> None:
+    # qualify keeps the USING name when the other table lacks the column; it is still not rewritten.
+    schema = Schema.from_dict(
+        {"tables": {"Customers": {"columns": {"CustomerID": "int"}}, "orders": {"columns": {"id": "int"}}}}
+    )
+    result = check("SELECT CustomerID FROM Customers JOIN orders USING (CustomerID)", "postgres", schema)
+    assert result.corrected_sql is None
+    assert result.correction_skipped is not None and "USING" in result.correction_skipped
