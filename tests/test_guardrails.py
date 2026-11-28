@@ -72,3 +72,17 @@ def test_custom_policies_replace_the_default(sales_schema: Schema) -> None:
 
 def test_check_values_can_be_disabled(sales_schema: Schema) -> None:
     assert check("SELECT id FROM sales.orders WHERE region = 'Cali'", "postgres", sales_schema, check_values=False).ok
+
+
+def test_top_level_functions_do_not_hide_the_modules() -> None:
+    import sql_guardrails
+    import sql_guardrails.lineage
+    import sql_guardrails.validate
+    from sql_guardrails import analyze_lineage, validate_sql
+
+    assert validate_sql is sql_guardrails.validate.validate
+    assert analyze_lineage is sql_guardrails.lineage.analyze
+    assert callable(sql_guardrails.validate.validate) and callable(sql_guardrails.lineage.analyze)
+    from sql_guardrails import validate
+
+    assert validate is sql_guardrails.validate  # the module

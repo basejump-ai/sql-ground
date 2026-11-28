@@ -38,6 +38,7 @@ class IssueCode(str, Enum):
     UNKNOWN_COLUMN = "unknown_column"
     AMBIGUOUS_COLUMN = "ambiguous_column"
     IDENTIFIER_CASE = "identifier_case"
+    SELECT_STAR = "select_star"
     UNKNOWN_VALUE = "unknown_value"
     UNRESOLVED_COLUMN = "unresolved_column"
     VALUE_LOOKUP_FAILED = "value_lookup_failed"
@@ -64,14 +65,49 @@ class Issue:
     suggestions: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class Fix:
+    """A change auto-quoting made to the query text.
+
+    Attributes:
+        identifier: The schema table or column the name refers to, for example ``app.Accounts.Id``.
+        written: The token as written, for example ``Id``.
+        replacement: What it was replaced with, for example ``"Id"``.
+        location: The clause, for example ``SELECT`` or ``FROM``.
+        start, end: Where ``written`` is in :attr:`CheckResult.sql` (``end`` exclusive).
+    """
+
+    identifier: str
+    written: str
+    replacement: str
+    location: str | None
+    start: int
+    end: int
+
+
 @dataclass
 class CheckResult:
-    """The outcome of checking one query. Collects every issue found rather than stopping at the first."""
+    """The outcome of checking one query. Collects every issue found rather than stopping at the first.
+
+    Attributes:
+        sql: The query as given.
+        dialect: The dialect it was checked in.
+        issues: Every problem found.
+        lineage: The query's lineage, when it could be analysed.
+        corrected_sql: With auto-quoting on, the query to run: ``sql`` itself when no name needed quoting, ``sql``
+            with the names in ``fixes`` quoted otherwise. None when auto-quoting is off, the query failed the
+            security check, or the rewrite was refused (see ``correction_skipped``).
+        fixes: The names auto-quoting rewrote. They are not reported as issues.
+        correction_skipped: Why auto-quoting did not produce ``corrected_sql``, when it was on and did not.
+    """
 
     sql: str
     dialect: str
     issues: list[Issue] = field(default_factory=list)
     lineage: QueryLineage | None = None
+    corrected_sql: str | None = None
+    fixes: list[Fix] = field(default_factory=list)
+    correction_skipped: str | None = None
 
     @property
     def ok(self) -> bool:

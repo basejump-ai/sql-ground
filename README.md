@@ -24,6 +24,9 @@ What it does, most useful first:
   comparisons the operator, literal values, casts and wrapping functions.
 - **Existence checks.** Unknown tables and columns (with close-match suggestions), ambiguous columns, and
   identifier-case problems in dialects that care.
+- **Auto-quoting (on by default).** Names the database only finds spelled exactly, such as a Postgres column
+  created as `"CustomerID"`, are quoted for you in `result.corrected_sql`, changing nothing else in the text.
+- **Optional `SELECT *` rejection**, with the table's columns listed so the model can name them.
 
 It never connects to a database and has no LLM client. Runtime dependencies are
 [sqlglot](https://github.com/tobymao/sqlglot) and PyYAML.
@@ -78,30 +81,57 @@ The SQL query has 2 problems. Fix every one and write the whole query again.
 
 `check()` runs the security policies first and stops there if any fail; otherwise, when a schema is given, it
 runs validation. `Guardrails(dialect, schema, ...)` holds the same settings for repeated use. Every result is a
-`CheckResult` with `ok`, `issues`, `errors`, `warnings`, `lineage`, `feedback()` and `raise_for_issues()`.
+`CheckResult` with `ok`, `issues`, `errors`, `warnings`, `lineage`, `feedback()` and `raise_for_issues()`, and,
+from auto-quoting, `corrected_sql`, `fixes` and `correction_skipped`.
 
 In an agent loop:
 
 ```python
 from sql_guardrails import Guardrails, Schema
 
-guard = Guardrails("postgres", Schema.from_dict({"tables": {"t": {"columns": {"x": "text"}}}}))
+guard = Guardrails("postgres", Schema.from_dict({"tables": {"t": {"columns": {"x": "text", "Total": "numeric"}}}}))
 
 
 def run_tool(sql: str) -> str:
     result = guard.check(sql)
     if not result.ok:
         return result.feedback()  # send this back to the model as the tool result
-    return "...run the query here, with a read-only database role..."
+    sql_to_run = result.corrected_sql  # the query with any names that need quotes quoted
+    return f"...run {sql_to_run} here, with a read-only database role..."
 
 
 print(run_tool("SELECT y FROM t"))
+print(run_tool("SELECT x, Total FROM t"))
 ```
 
 ```text
 The SQL query has 1 problem. Fix every one and write the whole query again.
 - Column `y` in the SELECT list does not exist in table `t`. Use only columns that exist.
+...run SELECT x, "Total" FROM t here, with a read-only database role...
 ```
+
+### Options
+
+`check(sql, dialect, schema=None, **options)`, `Guardrails(dialect, schema=None, **options)` and
+`validate_sql(sql, dialect, schema, **options)` take the same keyword options (`extra_denied_functions` and
+`policies` only apply to the first two, which run the security check):
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `auto_quote` | `True` | Quote names that must be spelled exactly, in `corrected_sql`, instead of reporting them. See [Auto-quoting](#auto-quoting). |
+| `reject_star` | `False` | Report every `*` in a select list as a `select_star` error. See [Rejecting `SELECT *`](#rejecting-select-). |
+| `check_values` | `True` | Ground string literals against known values. |
+| `value_lookup` | `None` | `(column) -> values`: all distinct values of a column the schema lists none for. |
+| `value_search` | `None` | `(column, predicate) -> values`: the values that could match a predicate's literals. Give this or `value_lookup`, not both. |
+| `max_listed_values` | `50` | The most values (or star columns) quoted back in one message. |
+| `extra_denied_functions` | `()` | Functions added to the read-only denylist. |
+| `policies` | `[ReadOnlyPolicy()]` | Replace the security policies. |
+
+The package exports `check`, `Guardrails`, `validate_sql` (the same function as
+`sql_guardrails.validate.validate`), `analyze_lineage` (`sql_guardrails.lineage.analyze`), `check_security` and
+`ensure_read_only`. `sql_guardrails.validate` and `sql_guardrails.lineage` are modules, so
+`from sql_guardrails import validate` gives the module; import the function as
+`from sql_guardrails.validate import validate`, or use `validate_sql`.
 
 ## `sql_guardrails.security`
 
@@ -263,8 +293,8 @@ The SQL query has 4 problems. Fix every one and write the whole query again.
 
 While a table is unknown, columns that might belong to it are not reported, to keep the feedback focused.
 
-`validate(sql, dialect, schema, *, value_lookup=None, check_values=True, max_listed_values=50)` returns a
-`CheckResult`. Each `Issue` has a `code`, a `message` written for the LLM, a `severity` (`error` or
+`validate(sql, dialect, schema, *, value_lookup=None, value_search=None, check_values=True,
+max_listed_values=50, reject_star=False, auto_quote=True)` returns a `CheckResult`. Each `Issue` has a `code`, a `message` written for the LLM, a `severity` (`error` or
 `warning`; only errors make `ok` false), an `identifier`, a `location` (`SELECT`, `WHERE`, `JOIN`, `FROM`, ...)
 and `suggestions`. A query that cannot be parsed or analysed gives an `unanalysable` error: it is never passed
 silently.
@@ -274,7 +304,8 @@ silently.
 | `unanalysable` | error | The SQL could not be parsed or analysed |
 | `unknown_table` / `ambiguous_table` | error | No table, or several tables, match the name |
 | `unknown_column` / `ambiguous_column` | error | No source, or several sources, have the column |
-| `identifier_case` | error | A case-sensitive identifier is spelled so the database would not find it |
+| `identifier_case` | error | A case-sensitive identifier is spelled so the database would not find it (with auto-quoting on, only when the rewrite was refused) |
+| `select_star` | error | A select list uses `*` (only with `reject_star=True`) |
 | `unknown_value` | error | A literal compared with a column is not among its known values |
 | `unresolved_column` | warning | A reference could not be traced to a table (for example `VALUES`, `UNNEST`) |
 | `value_lookup_failed` | warning | The value callback raised; that column was not grounded |
@@ -289,7 +320,7 @@ Security issues use `parse_error`, `empty_query`, `multiple_statements`, `not_a_
   `SIMILAR TO`, regular expressions, `= ANY(ARRAY[...])`, `LIKE ANY` and row-value `IN` are not checked.
   Literals in a `CASE WHEN` condition are checked like any other comparison.
 - **Negation.** A value that does not exist in `!=` or `NOT IN` is reported too, as a condition that excludes
-  nothing.
+  nothing. With `value_search` this relies on the callback's contract below.
 - **Case-insensitive comparisons.** `LOWER`, `UPPER`, `TRIM`, `LTRIM` and `RTRIM` around the column are applied
   to the known values first, so `LOWER(status) = 'Open'` is reported (it can never match) with the suggestion
   `'open'`. `ILIKE` ignores case. In `mysql` and `tsql`, whose default collations are case-insensitive, all
@@ -304,9 +335,13 @@ Security issues use `parse_error`, `empty_query`, `multiple_statements`, `not_a_
 
 ### Supplying values from your database
 
-When the schema lists no values for a column, `value_lookup` is called with a `SourceColumn` and returns its
-distinct values (or `None` for "unknown"). It is called at most once per column per check. If it raises, you get
-a `value_lookup_failed` warning and the column is skipped.
+When the schema lists no values for a column, one of two callbacks supplies them. Values in the schema always
+take precedence. A callback that returns `None` skips the column; one that raises gives a `value_lookup_failed`
+warning and the column is skipped.
+
+- `value_lookup(column)` is called with a `SourceColumn` and returns **all** the column's distinct values. It is
+  called at most once per column per check. An empty list means the column has no non-null values, so every
+  literal compared with it is reported.
 
 ```python
 import sqlite3
@@ -341,8 +376,196 @@ The SQL query has 1 problem. Fix every one and write the whole query again.
 - In WHERE, `leads.country` is compared with 'USA', which is not one of its values, so the query will return no rows for it. Its values are: 'United States', 'Canada', 'Mexico'.
 ```
 
-For high-cardinality columns, return a capped sample or `None`; with more than `max_listed_values` values the
-message quotes a sample.
+With more than `max_listed_values` values the message quotes a sample. For high-cardinality columns, use
+`value_search` instead.
+
+- `value_search(column, predicate)` is also given the `Predicate`: `operator`, `values` (the literals),
+  `negated`, `functions` (such as `("LOWER",)`) and `casts`. It returns **the column's values that could equal
+  or match any of the literals**, and may return more (similar values, a sample). That lets you run a narrowing
+  query instead of fetching every value. Return raw stored values: the predicate's `LOWER`, `UPPER` and `TRIM`
+  are applied to them here. It is called at most once per column and predicate per check (results depend on the
+  literals, so they are not cached per column).
+
+  Because the list may be partial, messages say "does not match any value in the database" and "Values found in
+  the database: ...", never "its values are". A literal missing from the list is reported, including in `!=`
+  and `NOT IN` (as excluding nothing), which is sound as long as the contract holds: if your query is capped and
+  hits the cap, return `None`. An empty list means nothing in the column matches any literal; the message then
+  tells the model to check the value or ask the user.
+
+The two forms are told apart by the parameter they are passed as, never by inspecting the callable, so lambdas,
+`functools.partial` objects, bound methods and `*args` functions are all called the same predictable way.
+
+`fuzzy_pattern(value)` builds the LIKE pattern for a narrowing query: lower-cased, every run of punctuation and
+whitespace replaced by `%`, wrapped in `%`, so `'Acme, Inc.'` gives `'%acme%inc%'`. Compared with
+`LOWER(column)` it finds every value equal to the literal (also through `LOWER`/`UPPER`/`TRIM`, for ASCII text)
+or matched by it as a LIKE pattern. The library still never connects to a database; you run the query.
+
+A complete callback, with the database cursor passed in by you. **The query execution is illustrative:** sqlite3
+from the standard library stands in for your database, so adapt the parameter style (`?` here, `%s` for
+psycopg), identifier quoting and `LIMIT` syntax (`TOP` in T-SQL) to your driver and dialect.
+
+```python
+import functools
+import sqlite3
+
+from sql_guardrails import Guardrails, Predicate, Schema, SourceColumn, fuzzy_pattern
+
+schema = Schema.from_dict({"tables": {"leads": {"columns": {"id": "integer", "company": "text"}}}})
+
+# Stand-in for your database.
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE leads (id INTEGER, company TEXT)")
+db.executemany(
+    "INSERT INTO leads VALUES (?, ?)",
+    [(1, "Acme Corp"), (2, "ACME Inc."), (3, "Globex"), (4, "Initech"), (5, "Umbrella Health")],
+)
+
+MAX_MATCHES = 200
+
+
+def search_values(cursor: sqlite3.Cursor, column: SourceColumn, predicate: Predicate) -> list[str] | None:
+    # Only query tables and columns from your own schema; the names are spelled as the schema spells them.
+    table = schema.table(column.table, schema=column.schema, database=column.database)
+    if table is None or table.column(column.column) is None:
+        return None
+    name, source = f'"{column.column}"', f'"{column.table}"'
+    patterns = [fuzzy_pattern(value) for value in predicate.string_values]
+    where = " OR ".join(f"LOWER({name}) LIKE ?" for _ in patterns)
+    rows = cursor.execute(
+        f"SELECT DISTINCT {name} FROM {source} WHERE {where} LIMIT {MAX_MATCHES + 1}", patterns
+    ).fetchall()
+    if len(rows) > MAX_MATCHES:
+        return None  # too many to be sure every match is in the list: skip this column
+    if not rows:
+        # Nothing resembles the literals. A few values still show the model their format.
+        rows = cursor.execute(f"SELECT DISTINCT {name} FROM {source} LIMIT 20").fetchall()
+    return [row[0] for row in rows]
+
+
+guard = Guardrails("sqlite", schema, value_search=functools.partial(search_values, db.cursor()))
+for company in ["Globex", "Acme", "Wayne Enterprises"]:
+    print(guard.check(f"SELECT id FROM leads WHERE company = '{company}'").feedback() or "ok")
+```
+
+```text
+ok
+The SQL query has 1 problem. Fix every one and write the whole query again.
+- In WHERE, `leads.company` is compared with 'Acme', which does not match any value in the database, so the query will return no rows for it. For 'Acme' did you mean 'Acme Corp' or 'ACME Inc.'? Values found in the database: 'Acme Corp', 'ACME Inc.'.
+The SQL query has 1 problem. Fix every one and write the whole query again.
+- In WHERE, `leads.company` is compared with 'Wayne Enterprises', which does not match any value in the database, so the query will return no rows for it. Values found in the database: 'Acme Corp', 'ACME Inc.', 'Globex', 'Initech', 'Umbrella Health'.
+```
+
+## Auto-quoting
+
+On by default. After the checks, every table and column name that refers to a schema identifier which must be
+spelled exactly, and that the database would resolve to a different spelling as written, is replaced by the
+quoted schema spelling. Only those tokens change: whitespace, comments, literals, keyword case, aliases and CTE
+names stay exactly as written, and a query that needs no change comes back byte-identical. Fixed names are not
+issues; they are listed in `result.fixes` (each with `identifier`, `written`, `replacement`, `location`, and
+`start`/`end` offsets into `result.sql`, which keeps the query as given).
+
+```python
+from sql_guardrails import Schema, check
+
+schema = Schema.from_dict(
+    {
+        "tables": {
+            "Customers": {"columns": {"CustomerID": "integer", "name": "text", "region": "text"}},
+            "orders": {"columns": {"id": "integer", "CustomerID": "integer", "amount": "numeric"}},
+        }
+    }
+)
+
+sql = """-- revenue per customer
+SELECT c.name, SUM(o.amount) AS revenue
+FROM Customers c JOIN orders o ON o.CustomerID = c.CustomerID
+WHERE c.region = 'West'
+GROUP BY c.name"""
+result = check(sql, "postgres", schema)
+print(result.ok)
+print(result.corrected_sql)
+for fix in result.fixes:
+    print(fix.location, fix.written, "->", fix.replacement)
+```
+
+```text
+True
+-- revenue per customer
+SELECT c.name, SUM(o.amount) AS revenue
+FROM "Customers" c JOIN orders o ON o."CustomerID" = c."CustomerID"
+WHERE c.region = 'West'
+GROUP BY c.name
+FROM Customers -> "Customers"
+JOIN CustomerID -> "CustomerID"
+JOIN CustomerID -> "CustomerID"
+```
+
+**When a name must be spelled exactly.** The schema's `case_sensitive` flag decides when it is set: `true`
+(the database only accepts this spelling) or `false` (it does not; this is how you opt a name out). When it is
+not set, the spelling decides, only where it is evidence:
+
+| Dialect | Inferred to need its exact spelling when the flag is unset | With `case_sensitive: true` |
+| --- | --- | --- |
+| `postgres` (folds unquoted names to lower case) | the name contains an upper-case letter (`CustomerID`, `REGION`) | quoted when written with another spelling |
+| `snowflake` (folds to upper case) | the name mixes upper and lower case (`CustomerID`); not all-lower-case names, because many tools list Snowflake's case-insensitive names in lower case | quoted when written with another spelling, so a lower-case `code` created as `"code"` must be marked |
+| `mysql`, `bigquery` | nothing | table names only (column names are case-insensitive) |
+| `redshift`, `athena`, `duckdb`, `tsql` | nothing | nothing: names are case-insensitive (Redshift folds quoted names too by default) |
+
+Other sqlglot dialects follow the row of their folding rule. The schema is taken as the statement of the real
+spelling: if a Postgres schema file says `CustomerID` for a column the database stores as `customerid`, a query
+that works unquoted would be broken by quoting it, so write the name as stored or set `case_sensitive: false`.
+A name with spaces or other characters that cannot be written bare needs no inference: a query can only refer
+to it quoted, and a wrongly-cased quoted reference is corrected like any other when the name is exact. Reserved
+words are not detected (see [Limits](#limits)).
+
+A reference to a CTE or subquery column is quoted when that column passes a schema column through under its
+own name (a bare column or a `*`), because its name is then the stored spelling; a name the query defines (a
+column alias, a CTE column list, a CTE name) is never quoted. Schema and database names are not rewritten.
+
+**When the query is not rewritten.** `corrected_sql` is `None` and `correction_skipped` says why when the query
+has an `unanalysable`, `unknown_table`, `ambiguous_table`, `unknown_column` or `ambiguous_column` error (the
+right spelling is not known yet), when a name that needs quotes is used where the analysis cannot follow it
+(a `JOIN ... USING` list, or a reference that cannot be traced), or when the rewritten query does not analyse to
+the same lineage. The result is then what `auto_quote=False` gives: names marked `case_sensitive: true` are
+reported as `identifier_case` errors. Other errors, such as `unknown_value` or `select_star`, do not stop the
+rewrite. Without a schema, `corrected_sql` is the query as given.
+
+The security policies always run on the query as written, and `check()` and `Guardrails` also run them on
+`corrected_sql`; if it failed them, it would be dropped like a refused rewrite. On a lineage you already have,
+`sql_guardrails.quoting.quote_identifiers(lineage, schema)` returns the same rewrite.
+
+**Auto-quoting is on by default.** With a schema, a name that must be spelled exactly and is written otherwise
+is fixed in `corrected_sql` instead of being reported as an `identifier_case` error, so such a query now passes;
+run `corrected_sql`, not the query as given. Names inferred from their spelling (see the table above) are fixed
+too, which no `identifier_case` check ever reported. `Column.case_sensitive` and `Table.case_sensitive` default
+to `None` (unset) instead of `False`. Pass `auto_quote=False` to keep the query as written: `corrected_sql` is
+then `None` and every issue is reported exactly as without the option.
+
+## Rejecting `SELECT *`
+
+Off by default. With `reject_star=True`, every `*` in a select list is a `select_star` error telling the model
+to name the columns, with the table's columns listed when the star reads one schema table. It works with and
+without a schema, from `check()`, `Guardrails` and `validate_sql()`.
+
+```python
+from sql_guardrails import Schema, check
+
+schema = Schema.from_dict({"tables": {"orders": {"columns": {"id": "integer", "region": "text", "amount": "numeric"}}}})
+
+result = check("SELECT * FROM orders WHERE EXISTS (SELECT * FROM orders)", "postgres", schema, reject_star=True)
+print(result.feedback())
+```
+
+```text
+The SQL query has 1 problem. Fix every one and write the whole query again.
+- The query selects `*`. Selecting columns with * is not allowed: name each column you need instead. The columns of `orders` are: `id`, `region`, `amount`.
+```
+
+What counts: `SELECT *` and `SELECT t.*`, also with `EXCEPT`, `EXCLUDE`, `REPLACE` or `RENAME` (the output
+still depends on the table definition), in the main query, CTEs, derived tables, set-operation branches, and
+scalar and `IN` subqueries. What does not: `COUNT(*)` and any other star that is a function argument, and the
+select list of an `EXISTS` subquery, which only tests whether a row exists (a CTE or derived table inside the
+`EXISTS` still counts).
 
 ## Schema format
 
@@ -381,12 +604,15 @@ tables:                                # tables with no schema
 ```python
 from sql_guardrails import Guardrails, load_schema
 
-guard = Guardrails("postgres", load_schema("schema.yml"))
-result = guard.check("SELECT state FROM customers WHERE state = 'Texas'")
+schema = load_schema("schema.yml")
+print(Guardrails("postgres", schema).check("SELECT state FROM customers WHERE state = 'Texas'").corrected_sql)
+
+result = Guardrails("postgres", schema, auto_quote=False).check("SELECT state FROM customers WHERE state = 'Texas'")
 print(result.feedback())
 ```
 
 ```text
+SELECT "State" FROM customers WHERE "State" = 'Texas'
 The SQL query has 2 problems. Fix every one and write the whole query again.
 - Column `state` in the SELECT list must be written as "State" (quoted, with exactly this capitalisation); as written the database looks for `state`.
 - Column `state` in WHERE must be written as "State" (quoted, with exactly this capitalisation); as written the database looks for `state`.
@@ -397,9 +623,11 @@ The SQL query has 2 problems. Fix every one and write the whole query again.
 - A table has `columns` and optionally `case_sensitive`. A schema can set `case_sensitive` for all its tables.
 - A column is `null`, a type string, or a mapping with `type`, `values`, `case_sensitive` and `description`.
 - Names match case-insensitively. Mark an identifier `case_sensitive: true` when the database only accepts its
-  exact spelling (for example created quoted with capitals in Postgres or Snowflake); then the validator checks
-  how the dialect resolves the spelling in the query. Dialects that sqlglot treats as case-insensitive
-  (`tsql`, `redshift`, `athena`, `duckdb`, and BigQuery and MySQL column names) never get case issues.
+  exact spelling (for example created quoted with capitals in Postgres or Snowflake), and `false` when it does
+  not. Unset (`None` on `Table` and `Column`), auto-quoting infers it from the spelling as described in
+  [Auto-quoting](#auto-quoting); `auto_quote=False` uses only names marked `true`. Dialects that sqlglot treats
+  as case-insensitive (`tsql`, `redshift`, `athena`, `duckdb`, and BigQuery and MySQL column names) never get
+  case issues.
 - Without `default_schema`, an unqualified table name matches a table in any schema if exactly one has that
   name; if several do, you get `ambiguous_table`.
 - You can also build `Schema(tables=(Table(...), ...))` directly from `Table` and `Column` dataclasses.
@@ -439,7 +667,7 @@ The SQL query has 1 problem. Fix every one and write the whole query again.
 
 What it reads: `models` (a table named by the model, or its `config.alias`) and `sources` (a table in the
 source's `schema`, defaulting to the source name, and `database`, named by `identifier` if set); `columns` with
-`data_type` and `quote: true` (case-sensitive); and `accepted_values` tests under `tests` or `data_tests`, with
+`data_type` and `quote` (as `case_sensitive`, unset when `quote` is not given); and `accepted_values` tests under `tests` or `data_tests`, with
 `values` directly or under `arguments`, which become known values.
 
 What it does not do: run dbt, read `dbt_project.yml`, `manifest.json` or `catalog.json`, render Jinja, or work
@@ -479,9 +707,18 @@ Read these before relying on the library for safety.
 - **Grounding gaps.** Not checked: numeric literals, functions other than `LOWER`/`UPPER`/`TRIM`, expression
   aliases, `USING` join columns (sqlglot rewrites them as `COALESCE`), `= ANY(ARRAY[...])`, `LIKE ANY`,
   row-value `IN`, `SIMILAR TO` and regular expressions. Collation is assumed to be the dialect default.
-- **Case checks need `case_sensitive`.** An identifier not marked case-sensitive is matched case-insensitively,
-  so a quoted `"Region"` for a Postgres column named `region` is not reported, though Postgres would reject it.
-  Two schema names that differ only by case (`Code` and `code` in one table) are treated as one; the first wins.
+- **Case checks follow the schema's spelling.** A name that is neither marked case-sensitive nor inferred to
+  be is matched case-insensitively, so a quoted `"Region"` for a Postgres column named `region` is not reported
+  or rewritten, though Postgres would reject it. Inference trusts the schema: a Postgres schema that spells a
+  column `CustomerID` when the database stores `customerid` makes auto-quoting break a working query (set
+  `case_sensitive: false`). Two schema names that differ only by case (`Code` and `code` in one table) are
+  treated as one; the first wins.
+- **Auto-quoting gaps.** It refuses (and reports as without it) when a name that needs quotes appears in a
+  `JOIN ... USING` list or in a reference the lineage cannot trace, and when a BigQuery name is written as one
+  backticked path (`` `project.dataset.Table` ``). Schema and database names are never quoted. Column names
+  that are reserved words are not quoted, because sqlglot has no reserved-word list for these dialects:
+  `SELECT user FROM accounts` passes unchanged in Postgres, which reads `user` as `CURRENT_USER`, and
+  `SELECT order FROM accounts` passes although Postgres rejects it.
 - **Suggestions are heuristics** (case-only differences, prefixes, word initials, then string similarity). They
   can miss, as in `'USA'` against `'United States'` above, or suggest the wrong value. Nothing here has been
   measured for accuracy on real LLM output.

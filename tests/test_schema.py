@@ -123,3 +123,30 @@ def test_dbt_malformed(tmp_path: Path) -> None:
     path.write_text("models: {a: 1}\n")
     with pytest.raises(SchemaError, match="list of mappings"):
         load_dbt_schema(path)
+
+
+def test_case_sensitive_is_unset_unless_stated() -> None:
+    schema = Schema.from_dict(
+        {
+            "schemas": {
+                "a": {"case_sensitive": True, "tables": {"t": {}, "u": {"case_sensitive": False}}},
+                "b": {"tables": {"v": {"columns": {"x": "int", "Y": {"case_sensitive": False}, "Z": {}}}}},
+            }
+        }
+    )
+    t, u, v = (schema.table(name) for name in ("t", "u", "v"))
+    assert t is not None and t.case_sensitive is True  # inherited from the schema
+    assert u is not None and u.case_sensitive is False  # the table's own setting wins
+    assert v is not None and v.case_sensitive is None
+    assert [c.case_sensitive for c in v.columns] == [None, False, None]
+    assert Column(name="x").case_sensitive is None and Table(name="t").case_sensitive is None
+
+
+def test_dbt_quote_is_unset_unless_given(tmp_path: Path) -> None:
+    path = tmp_path / "schema.yml"
+    path.write_text(
+        "models:\n  - name: m\n    columns:\n      - name: A\n      - name: B\n        quote: false\n"
+        "      - name: C\n        quote: true\n"
+    )
+    [table] = load_dbt_schema(path).tables
+    assert [c.case_sensitive for c in table.columns] == [None, False, True]

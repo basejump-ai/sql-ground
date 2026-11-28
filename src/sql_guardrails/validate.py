@@ -7,14 +7,18 @@ Checks, in order:
 * every column exists in the table it reads from (``unknown_column``) and is not ambiguous
   (``ambiguous_column``);
 * identifiers the schema marks case-sensitive are spelled so the database resolves them (``identifier_case``);
+  with auto-quoting on (the default) such names are quoted in ``CheckResult.corrected_sql`` instead of being
+  reported, see :mod:`sql_guardrails.quoting`;
+* optionally, no ``*`` in a select list (``select_star``), see :func:`star_issues`;
 * value grounding: string literals compared with a column are among that column's known values
   (``unknown_value``), with close-match suggestions.
 
 Value grounding rules:
 
-* Known values come from the schema (``Column.values``) or, if the schema has none, from the ``value_lookup``
-  callback. A column with no known values is skipped. A callback that raises gives a ``value_lookup_failed``
-  warning and the column is skipped.
+* Known values come from the schema (``Column.values``) or, if the schema has none, from a callback:
+  ``value_lookup(column)`` returns all of the column's values; ``value_search(column, predicate)`` returns the
+  values that could match the predicate's literals (and may return more). A column with no known values is
+  skipped. A callback that raises gives a ``value_lookup_failed`` warning and the column is skipped.
 * ``=``, ``!=``, ``IN`` and ``NOT IN`` need an exact match. ``LIKE`` and ``ILIKE`` patterns must match at least
   one known value (``%`` and ``_`` wildcards; ``\\`` escapes them). ``SIMILAR TO``, regular expressions, range
   comparisons, ``BETWEEN`` and ``IS`` are not checked.
@@ -35,7 +39,8 @@ from __future__ import annotations
 import difflib
 import logging
 import re
-from collections.abc import Callable, Iterable, Sequence
+import string
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import Any
 
 from sqlglot import errors as sqlglot_errors
@@ -44,15 +49,37 @@ from sqlglot import exp
 from sql_guardrails._dialects import CASE_INSENSITIVE_COLLATION_DIALECTS, get_dialect, quote, resolved_spelling
 from sql_guardrails.errors import AnalysisError
 from sql_guardrails.issues import CheckResult, Issue, IssueCode, Severity
-from sql_guardrails.lineage import ColumnReference, Predicate, QueryLineage, SourceColumn, Usage, analyze
+from sql_guardrails.lineage import (
+    ColumnReference,
+    Predicate,
+    QueryLineage,
+    SourceColumn,
+    Usage,
+    _parse_query,
+    analyze,
+)
+from sql_guardrails.quoting import BLOCKING_CODES, quote_identifiers
 from sql_guardrails.schema import Column, Schema
 
-__all__ = ["ValueLookup", "validate", "validate_lineage"]
+__all__ = [
+    "ValueLookup",
+    "ValueSearch",
+    "fuzzy_pattern",
+    "star_issues",
+    "suggest_values",
+    "validate",
+    "validate_lineage",
+]
 
 logger = logging.getLogger(__name__)
 
 ValueLookup = Callable[[SourceColumn], Iterable[Any] | None]
-"""Called with a physical column; returns its distinct values, or None if they are unknown."""
+"""Called with a physical column; returns all of its distinct values, or None if they are unknown."""
+
+ValueSearch = Callable[[SourceColumn, Predicate], Iterable[Any] | None]
+"""Called with a physical column and the predicate comparing it with literals; returns the column's values
+that could equal or match any of the predicate's string literals (more are allowed), or None if unknown.
+Return the column's raw values: the predicate's ``LOWER``/``UPPER``/``TRIM`` are applied to them here."""
 
 _EXACT_OPERATORS = frozenset({"=", "!=", "IN", "IS NOT DISTINCT FROM", "IS DISTINCT FROM"})
 _PATTERN_OPERATORS = frozenset({"LIKE", "ILIKE"})
@@ -72,8 +99,11 @@ def validate(
     schema: Schema,
     *,
     value_lookup: ValueLookup | None = None,
+    value_search: ValueSearch | None = None,
     check_values: bool = True,
     max_listed_values: int = 50,
+    reject_star: bool = False,
+    auto_quote: bool = True,
 ) -> CheckResult:
     """Validate ``sql`` against ``schema``.
 
@@ -81,15 +111,24 @@ def validate(
         sql: One SELECT query.
         dialect: A sqlglot dialect name.
         schema: The tables the query may use.
-        value_lookup: Optional callback returning the distinct values of a column, used when the schema lists
+        value_lookup: Optional callback returning all distinct values of a column, used when the schema lists
             none. It is called at most once per column per call to ``validate``.
+        value_search: Optional callback returning the values of a column that could match a predicate, used
+            when the schema lists none. It is called at most once per column and predicate. Give
+            ``value_lookup`` or ``value_search``, not both.
         check_values: Set False to skip value grounding.
         max_listed_values: The most known values to quote back in one message.
+        reject_star: Report every ``*`` in a select list as a ``select_star`` error (see :func:`star_issues`).
+        auto_quote: Quote names that must be spelled exactly, in ``corrected_sql``, instead of reporting them
+            (see :mod:`sql_guardrails.quoting`). False keeps the query as written and reports
+            ``identifier_case`` issues for names the schema marks ``case_sensitive``.
 
     Returns:
-        A result holding every issue found, and the lineage when the query could be analysed.
+        A result holding every issue found, the lineage when the query could be analysed and, with
+        ``auto_quote``, the corrected SQL.
     """
     get_dialect(dialect)
+    _check_callbacks(value_lookup, value_search)
     result = CheckResult(sql=sql, dialect=dialect)
     try:
         lineage = analyze(sql, dialect, schema)
@@ -103,18 +142,49 @@ def validate(
                 )
             ]
         )
+        if reject_star:
+            result.extend(star_issues(sql, dialect, schema, max_listed_values=max_listed_values))
+        if auto_quote:
+            result.correction_skipped = "The query could not be analysed, so it was not rewritten."
         return result
     result.lineage = lineage
+    if reject_star:
+        result.extend(star_issues(sql, dialect, schema, max_listed_values=max_listed_values))
     result.extend(
         validate_lineage(
             lineage,
             schema,
             value_lookup=value_lookup,
+            value_search=value_search,
             check_values=check_values,
             max_listed_values=max_listed_values,
         )
     )
+    if auto_quote:
+        _auto_quote(result, lineage, schema)
     return result
+
+
+def _check_callbacks(value_lookup: ValueLookup | None, value_search: ValueSearch | None) -> None:
+    if value_lookup is not None and value_search is not None:
+        raise ValueError("Give value_lookup or value_search, not both.")
+
+
+def _auto_quote(result: CheckResult, lineage: QueryLineage, schema: Schema) -> None:
+    blocking = sorted({issue.code.value for issue in result.issues if issue.code in BLOCKING_CODES})
+    if blocking:
+        result.correction_skipped = (
+            f"The query was not rewritten because it has errors to fix first ({', '.join(blocking)})."
+        )
+        return
+    quoted = quote_identifiers(lineage, schema)
+    if quoted.sql is None:
+        result.correction_skipped = quoted.skipped
+        return
+    result.corrected_sql = quoted.sql
+    result.fixes = quoted.fixes
+    # Every identifier_case issue is a name the rewrite quoted.
+    result.issues = [issue for issue in result.issues if issue.code is not IssueCode.IDENTIFIER_CASE]
 
 
 def validate_lineage(
@@ -122,10 +192,16 @@ def validate_lineage(
     schema: Schema,
     *,
     value_lookup: ValueLookup | None = None,
+    value_search: ValueSearch | None = None,
     check_values: bool = True,
     max_listed_values: int = 50,
 ) -> list[Issue]:
-    """Run the checks on an existing :class:`~sql_guardrails.lineage.QueryLineage` (made with the same schema)."""
+    """Run the checks on an existing :class:`~sql_guardrails.lineage.QueryLineage` (made with the same schema).
+
+    This reports ``identifier_case`` issues and never rewrites; use :func:`sql_guardrails.quoting.quote_identifiers`
+    on the same lineage for that.
+    """
+    _check_callbacks(value_lookup, value_search)
     dialect = get_dialect(lineage.dialect)
     issues: list[Issue] = []
 
@@ -139,7 +215,7 @@ def validate_lineage(
     for issue in _column_issues(lineage, dialect, has_unknown_tables):
         add(issue)
     if check_values:
-        grounder = _Grounder(lineage.dialect, schema, value_lookup, max_listed_values)
+        grounder = _Grounder(lineage.dialect, schema, value_lookup, value_search, max_listed_values)
         for reference in lineage.columns:
             for issue in grounder.check(reference):
                 add(issue)
@@ -301,6 +377,107 @@ def _column_issues(lineage: QueryLineage, dialect: Any, has_unknown_tables: bool
     return issues
 
 
+# Stars
+
+
+def _is_star(projection: exp.Expr) -> bool:
+    return isinstance(projection, exp.Star) or (
+        isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star)
+    )
+
+
+def _enclosing(select: exp.Expr) -> exp.Expr | None:
+    """The nearest ancestor of a SELECT that is not a set operation or an unaliased wrapper around it."""
+    node = select.parent
+    while isinstance(node, (exp.SetOperation, exp.Subquery, exp.Paren)):
+        if isinstance(node, exp.Subquery) and node.alias:
+            return node
+        node = node.parent
+    return node
+
+
+def _star_context(select: exp.Select) -> str:
+    node: exp.Expr | None = select
+    while node is not None:
+        if isinstance(node, exp.CTE):
+            return f"CTE `{node.alias}`"
+        node = node.parent
+    return "query" if _enclosing(select) is None else "subquery"
+
+
+def _select_stars(statement: exp.Expr) -> Iterator[tuple[exp.Select, exp.Expr]]:
+    for select in statement.find_all(exp.Select):
+        if isinstance(_enclosing(select), exp.Exists):
+            continue  # EXISTS only tests whether a row exists; its select list is never read
+        for projection in select.expressions:
+            if _is_star(projection):
+                yield select, projection
+
+
+def _star_columns(select: exp.Select, projection: exp.Expr, schema: Schema, ctes: set[str]) -> tuple[str, list[str]]:
+    """The schema table a star reads and the columns it stands for, when it reads exactly one schema table."""
+    qualifier = projection.table if isinstance(projection, exp.Column) else None
+    from_ = select.args.get("from_")
+    sources = [from_.this] if isinstance(from_, exp.From) else []
+    sources += [join.this for join in select.args.get("joins") or []]
+    if qualifier:
+        sources = [node for node in sources if node.alias_or_name.casefold() == qualifier.casefold()]
+    if len(sources) != 1 or not isinstance(sources[0], exp.Table) or not isinstance(sources[0].this, exp.Identifier):
+        return "", []
+    node = sources[0]
+    if not node.db and node.name.casefold() in ctes:
+        return "", []
+    table = schema.table(node.name, schema=node.db or None, database=node.catalog or None)
+    if table is None:
+        return "", []
+    star = projection.this if isinstance(projection, exp.Column) else projection
+    excluded = {c.name.casefold() for c in star.args.get("except_") or [] if isinstance(c, exp.Column)}
+    return table.qualified_name, [c.name for c in table.columns if c.name.casefold() not in excluded]
+
+
+def star_issues(sql: str, dialect: str, schema: Schema | None = None, *, max_listed_values: int = 50) -> list[Issue]:
+    """Report every ``*`` in a select list as a ``select_star`` error.
+
+    Counted: ``SELECT *`` and ``SELECT t.*``, also with ``EXCEPT``/``EXCLUDE``/``REPLACE``/``RENAME``, in the
+    main query, in CTEs, in derived tables, in set-operation branches and in scalar and ``IN`` subqueries.
+    Not counted: ``COUNT(*)`` and any other star that is a function argument, and the select list of an
+    ``EXISTS`` subquery, which is never read. With a schema, the message lists the columns the star stands for
+    when it reads a single schema table. SQL that cannot be parsed gives no issues here; :func:`validate`
+    reports it as ``unanalysable``.
+    """
+    get_dialect(dialect)
+    try:
+        statement = _parse_query(sql, dialect)
+    except AnalysisError:
+        return []
+    ctes = {cte.alias.casefold() for cte in statement.find_all(exp.CTE)}
+    issues: list[Issue] = []
+    for select, projection in _select_stars(statement):
+        written = projection.sql(dialect=dialect)
+        message = (
+            f"The {_star_context(select)} selects `{written}`. Selecting columns with * is not allowed: name "
+            "each column you need instead."
+        )
+        suggestions: tuple[str, ...] = ()
+        if schema is not None:
+            table, columns = _star_columns(select, projection, schema, ctes)
+            if columns:
+                suggestions = tuple(columns[:max_listed_values])
+                listed = ", ".join(f"`{name}`" for name in suggestions)
+                more = f" and {len(columns) - len(suggestions)} more" if len(columns) > len(suggestions) else ""
+                message += f" The columns of `{table}` are: {listed}{more}."
+        issue = Issue(
+            code=IssueCode.SELECT_STAR,
+            message=message,
+            identifier=written,
+            location="SELECT",
+            suggestions=suggestions,
+        )
+        if issue not in issues:
+            issues.append(issue)
+    return issues
+
+
 # Value grounding
 
 
@@ -365,47 +542,97 @@ def suggest_values(literal: str, values: Sequence[str], n: int = 3) -> tuple[str
     return tuple(ranked[:n])
 
 
+_SEPARATORS = re.compile(f"[{re.escape(string.punctuation)}\\s]+")
+
+
+def fuzzy_pattern(value: str) -> str:
+    """Build a LIKE pattern that finds stored values resembling ``value``, for the narrowing query of a
+    ``value_search`` callback.
+
+    The value is lower-cased, every run of punctuation and whitespace becomes ``%``, and the result is wrapped
+    in ``%``: ``'Acme, Inc.'`` gives ``'%acme%inc%'``. Compare it with the lower-cased column,
+    ``WHERE LOWER(col) LIKE ?``. A stored value equal to ``value``, or equal to it after ``LOWER``, ``UPPER`` or
+    ``TRIM``, matches the pattern (for ASCII text), and so does every value that ``value`` matches when it is
+    itself a LIKE pattern, because ``%``, ``_`` and ``\\`` are punctuation. The pattern contains no quote
+    characters; pass it as a query parameter all the same. A value with no letters or digits gives ``'%'``.
+    """
+    words = [word for word in _SEPARATORS.split(value.lower()) if word]
+    return "%" + "%".join(words) + "%" if words else "%"
+
+
 def _quote_values(values: Sequence[str]) -> str:
     return ", ".join("'" + value.replace("'", "''") + "'" for value in values)
 
 
+_ValueKey = tuple[Any, ...]
+
+
 class _Grounder:
-    def __init__(self, dialect: str, schema: Schema, value_lookup: ValueLookup | None, max_listed_values: int):
+    def __init__(
+        self,
+        dialect: str,
+        schema: Schema,
+        value_lookup: ValueLookup | None,
+        value_search: ValueSearch | None,
+        max_listed_values: int,
+    ):
         self.dialect = dialect
         self.schema = schema
         self.value_lookup = value_lookup
+        self.value_search = value_search
         self.max_listed_values = max_listed_values
-        self.cache: dict[str, list[str] | None] = {}
+        self.cache: dict[_ValueKey, list[str] | None] = {}
         self.failed: set[str] = set()
 
     def _schema_column(self, source: SourceColumn) -> Column | None:
         table = self.schema.table(source.table, schema=source.schema, database=source.database)
         return table.column(source.column) if table is not None else None
 
-    def _known_values(self, source: SourceColumn, column: Column) -> tuple[list[str] | None, Issue | None]:
+    def _fetch(self, source: SourceColumn, predicate: Predicate) -> Iterable[Any] | None:
+        if self.value_search is not None:
+            return self.value_search(source, predicate)
+        assert self.value_lookup is not None
+        return self.value_lookup(source)
+
+    def _known_values(
+        self, source: SourceColumn, column: Column, predicate: Predicate
+    ) -> tuple[list[str] | None, bool, Issue | None]:
+        """The values to compare with, whether they may be only some of the column's values, and an issue
+        when the callback failed."""
         if column.values is not None:
-            return [str(v) for v in column.values if v is not None], None
-        if self.value_lookup is None:
-            return None, None
-        key = source.qualified_name.casefold()
+            return [str(v) for v in column.values if v is not None], False, None
+        if self.value_lookup is None and self.value_search is None:
+            return None, False, None
+        column_key = source.qualified_name.casefold()
+        partial = self.value_search is not None
+        # A search depends on the literals, so its results are cached per predicate, not per column.
+        key: _ValueKey = (
+            (column_key, predicate.operator, predicate.values, predicate.negated, predicate.functions, predicate.casts)
+            if partial
+            else (column_key,)
+        )
         if key not in self.cache:
             try:
-                found = self.value_lookup(source)
+                found = self._fetch(source, predicate)
             except Exception as e:  # the callback is caller code; report its failure instead of crashing
                 logger.debug("Value lookup failed for %s", source.qualified_name, exc_info=True)
                 self.cache[key] = None
-                if key not in self.failed:
-                    self.failed.add(key)
-                    return None, Issue(
-                        code=IssueCode.VALUE_LOOKUP_FAILED,
-                        message=f"The values of `{source.qualified_name}` could not be fetched "
-                        f"({type(e).__name__}), so the literals compared with it were not checked.",
-                        severity=Severity.WARNING,
-                        identifier=source.qualified_name,
+                if column_key not in self.failed:
+                    self.failed.add(column_key)
+                    return (
+                        None,
+                        partial,
+                        Issue(
+                            code=IssueCode.VALUE_LOOKUP_FAILED,
+                            message=f"The values of `{source.qualified_name}` could not be fetched "
+                            f"({type(e).__name__}), so the literals compared with it were not checked.",
+                            severity=Severity.WARNING,
+                            identifier=source.qualified_name,
+                        ),
                     )
-                return None, None
+                return None, partial, None
             self.cache[key] = None if found is None else [str(v) for v in found if v is not None]
-        return self.cache[key], None
+        return self.cache[key], partial, None
 
     def check(self, reference: ColumnReference) -> list[Issue]:
         predicate = reference.predicate
@@ -423,15 +650,17 @@ class _Grounder:
 
         issues: list[Issue] = []
         candidates: list[tuple[SourceColumn, list[str]]] = []
+        partial = False
         for source in sources:
             column = self._schema_column(source)
             if column is None or not _is_text_type(column.type, self.dialect):
                 return issues
-            values, issue = self._known_values(source, column)
+            values, from_search, issue = self._known_values(source, column, predicate)
             if issue is not None:
                 issues.append(issue)
             if values is None:
                 return issues
+            partial = partial or from_search
             transformed = values
             for function in predicate.functions:
                 transformed = [_STRING_FUNCTIONS[function](v) for v in transformed]
@@ -444,7 +673,7 @@ class _Grounder:
             if not any(self._matches(literal, predicate, values, case_insensitive) for _, values in candidates)
         ]
         if unmatched:
-            issues.append(self._issue(reference, predicate, candidates, unmatched))
+            issues.append(self._issue(reference, predicate, candidates, unmatched, partial))
         return issues
 
     @staticmethod
@@ -463,6 +692,7 @@ class _Grounder:
         predicate: Predicate,
         candidates: list[tuple[SourceColumn, list[str]]],
         unmatched: list[str],
+        partial: bool,
     ) -> Issue:
         location = _location(reference)
         clause = _where(reference)
@@ -480,17 +710,23 @@ class _Grounder:
                 hints.append(f"for '{literal}' did you mean {' or '.join(repr(s) for s in found)}?")
         pattern = predicate.operator in _PATTERN_OPERATORS
         listed = _quote_values(unmatched)
-        if pattern:
+        one = len(unmatched) == 1
+        if partial:
+            # The values came from a search: they show what exists near the literals, not the whole column.
+            if pattern:
+                noun, verb = ("pattern", "matches") if one else ("patterns", "match")
+                what = f"the {noun} {listed}, which {verb} no value in the database"
+            else:
+                what = f"{listed}, which {'does' if one else 'do'} not match any value in the database"
+        elif pattern:
             what = (
                 f"the pattern {listed}, which matches none of its values"
-                if len(unmatched) == 1
+                if one
                 else (f"the patterns {listed}, which match none of its values")
             )
         else:
             what = (
-                f"{listed}, which is not one of its values"
-                if len(unmatched) == 1
-                else (f"{listed}, which are not among its values")
+                f"{listed}, which is not one of its values" if one else (f"{listed}, which are not among its values")
             )
         effect = (
             " so the condition excludes nothing"
@@ -500,7 +736,20 @@ class _Grounder:
         message = f"In {clause}, {target} is compared with {what},{effect}."
         if hints:
             message += " " + " ".join(hint[0].upper() + hint[1:] for hint in hints)
-        if not all_values:
+        if partial:
+            if not all_values:
+                message += (
+                    " No similar value was found either; check the value, or ask the user which value they mean."
+                )
+            elif len(all_values) <= self.max_listed_values:
+                message += f" Values found in the database: {_quote_values(all_values)}."
+            else:
+                sample = all_values[: self.max_listed_values]
+                message += (
+                    f" Here are {len(sample)} of the {len(all_values)} values found; match their format: "
+                    f"{_quote_values(sample)}."
+                )
+        elif not all_values:
             message += " The column has no known non-null values."
         elif len(all_values) <= self.max_listed_values:
             message += f" Its values are: {_quote_values(all_values)}."

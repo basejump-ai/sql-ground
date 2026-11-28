@@ -255,3 +255,14 @@ def test_cte_names_are_not_tables() -> None:
 def test_unanalysable_sql_raises(sql: str) -> None:
     with pytest.raises(AnalysisError):
         analyze(sql, "postgres")
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_table_name_as_qualifier(dialect: str, sales_schema: Schema) -> None:
+    # In Snowflake qualify generates upper-case aliases; written qualifiers must still match them.
+    lineage = analyze(
+        "SELECT orders.region, ORDERS.* FROM sales.orders WHERE orders.region = 'CA'", dialect, sales_schema
+    )
+    assert all(ref.resolved for ref in lineage.columns)
+    assert lineage.stars == []
+    assert {s.qualified_name for s in lineage.source_columns()} >= {"sales.orders.region", "sales.orders.amount"}

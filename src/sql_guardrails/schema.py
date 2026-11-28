@@ -1,8 +1,9 @@
 """A small schema model (databases, schemas, tables, columns) and loaders for it.
 
-Names are matched case-insensitively when a query is checked. Mark an identifier ``case_sensitive`` when the
-database only accepts its exact spelling (for example a Postgres column created as ``"Region"``); the
-validator then reports references whose spelling the database would resolve differently.
+Names are matched case-insensitively when a query is checked. Mark an identifier ``case_sensitive: true`` when
+the database only accepts its exact spelling (for example a Postgres column created as ``"Region"``), or
+``case_sensitive: false`` when it does not. Left unset, the checks infer it from the spelling where the dialect
+makes that safe (see :func:`sql_guardrails.quoting.exact_spelling`).
 
 Three ways to build a :class:`Schema`:
 
@@ -34,14 +35,15 @@ class Column:
         type: The column type as text (for example ``varchar(20)``), or None if unknown.
         values: The complete set of values the column can hold, if known. Used to ground string literals
             that a query compares against this column. None means unknown, which skips grounding.
-        case_sensitive: The database only accepts this exact spelling of the name.
+        case_sensitive: True when the database only accepts this exact spelling of the name, False when it
+            does not, None when the schema does not say (auto-quoting then infers it from the spelling).
         description: Free text, not used by the checks.
     """
 
     name: str
     type: str | None = None
     values: tuple[Any, ...] | None = None
-    case_sensitive: bool = False
+    case_sensitive: bool | None = None
     description: str | None = None
 
 
@@ -54,14 +56,15 @@ class Table:
         columns: The table's columns.
         schema: The schema (namespace) the table is in, or None.
         database: The database or catalog the schema is in, or None.
-        case_sensitive: The database only accepts this exact spelling of the table name.
+        case_sensitive: True when the database only accepts this exact spelling of the table name, False when
+            it does not, None when the schema does not say.
     """
 
     name: str
     columns: tuple[Column, ...] = ()
     schema: str | None = None
     database: str | None = None
-    case_sensitive: bool = False
+    case_sensitive: bool | None = None
 
     @property
     def qualified_name(self) -> str:
@@ -170,9 +173,7 @@ def _parse_column(name: Any, spec: Any, where: str) -> Column:
     values = spec.get("values")
     if values is not None and (isinstance(values, str) or not isinstance(values, Sequence)):
         raise SchemaError(f"{where}.values must be a list.")
-    case_sensitive = spec.get("case_sensitive", False)
-    if not isinstance(case_sensitive, bool):
-        raise SchemaError(f"{where}.case_sensitive must be true or false.")
+    case_sensitive = _flag(spec, where)
     return Column(
         name=str(name),
         type=None if spec.get("type") is None else str(spec["type"]),
@@ -182,14 +183,22 @@ def _parse_column(name: Any, spec: Any, where: str) -> Column:
     )
 
 
+def _flag(spec: Mapping[str, Any], where: str) -> bool | None:
+    value = spec.get("case_sensitive")
+    if value is not None and not isinstance(value, bool):
+        raise SchemaError(f"{where}.case_sensitive must be true or false.")
+    return value
+
+
 def _parse_tables(
-    data: Any, where: str, schema: str | None, database: str | None, default_case_sensitive: bool
+    data: Any, where: str, schema: str | None, database: str | None, default_case_sensitive: bool | None
 ) -> list[Table]:
     tables = []
     for table_name, table_spec in _mapping(data, where).items():
         table_where = f"{where}.{table_name}"
         table_spec = _mapping(table_spec, table_where)
         _check_keys(table_spec, _TABLE_KEYS, table_where)
+        case_sensitive = _flag(table_spec, table_where)
         columns = tuple(
             _parse_column(col_name, col_spec, f"{table_where}.columns.{col_name}")
             for col_name, col_spec in _mapping(table_spec.get("columns"), f"{table_where}.columns").items()
@@ -200,7 +209,7 @@ def _parse_tables(
                 columns=columns,
                 schema=schema,
                 database=database,
-                case_sensitive=bool(table_spec.get("case_sensitive", default_case_sensitive)),
+                case_sensitive=default_case_sensitive if case_sensitive is None else case_sensitive,
             )
         )
     return tables
@@ -218,7 +227,7 @@ def _parse_schemas(data: Any, where: str, database: str | None) -> list[Table]:
                 f"{schema_where}.tables",
                 schema=str(schema_name),
                 database=database,
-                default_case_sensitive=bool(schema_spec.get("case_sensitive", False)),
+                default_case_sensitive=_flag(schema_spec, schema_where),
             )
         )
     return tables
@@ -236,7 +245,7 @@ def _parse_native(data: Any) -> Schema:
         _check_keys(db_spec, {"schemas"}, f"databases.{db_name}")
         tables.extend(_parse_schemas(db_spec.get("schemas"), f"databases.{db_name}.schemas", str(db_name)))
     tables.extend(_parse_schemas(data.get("schemas"), "schemas", None))
-    tables.extend(_parse_tables(data.get("tables"), "tables", None, None, False))
+    tables.extend(_parse_tables(data.get("tables"), "tables", None, None, None))
     default_schema = data.get("default_schema")
     return Schema(tables=tuple(tables), default_schema=None if default_schema is None else str(default_schema))
 
@@ -259,7 +268,8 @@ def load_dbt_schema(
       ``generate_schema_name``;
     * each source table becomes a table in the source's ``schema`` (default: the source name) and
       ``database``, named by its ``identifier`` if set;
-    * ``columns`` become columns, with ``data_type`` as the type and ``quote: true`` as case-sensitive;
+    * ``columns`` become columns, with ``data_type`` as the type and ``quote`` as ``case_sensitive`` (unset when
+      ``quote`` is not given);
     * an ``accepted_values`` test (under ``tests`` or ``data_tests``, with ``values`` directly or under
       ``arguments``) becomes the column's known values.
 
@@ -299,12 +309,16 @@ def load_dbt_schema(
                         columns=_dbt_columns(table.get("columns"), f"{path}: source {source_name}.{table_name}"),
                         schema=str(source_schema),
                         database=None if source.get("database") is None else str(source.get("database")),
-                        case_sensitive=bool(
-                            _mapping(table.get("quoting"), f"{path}: quoting").get("identifier", False)
+                        case_sensitive=_optional_bool(
+                            _mapping(table.get("quoting"), f"{path}: quoting").get("identifier")
                         ),
                     )
                 )
     return Schema(tables=tuple(tables), default_schema=default_schema)
+
+
+def _optional_bool(value: Any) -> bool | None:
+    return None if value is None else bool(value)
 
 
 def _list(value: Any, where: str) -> list[Mapping[str, Any]]:
@@ -335,7 +349,7 @@ def _dbt_columns(value: Any, where: str) -> tuple[Column, ...]:
                 name=str(name),
                 type=None if col.get("data_type") is None else str(col["data_type"]),
                 values=values,
-                case_sensitive=bool(col.get("quote", False)),
+                case_sensitive=_optional_bool(col.get("quote")),
                 description=col.get("description"),
             )
         )
