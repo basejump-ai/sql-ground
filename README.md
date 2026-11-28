@@ -514,8 +514,9 @@ not set, the spelling decides, only where it is evidence:
 Other sqlglot dialects follow the row of their folding rule. The schema is taken as the statement of the real
 spelling: if a Postgres schema file says `CustomerID` for a column the database stores as `customerid`, a query
 that works unquoted would be broken by quoting it, so write the name as stored or set `case_sensitive: false`.
-Names that cannot be written bare at all (spaces, reserved words) need no inference: a query can only refer
-to them quoted, and a wrongly-cased quoted reference is corrected like any other when the name is exact.
+A name with spaces or other characters that cannot be written bare needs no inference: a query can only refer
+to it quoted, and a wrongly-cased quoted reference is corrected like any other when the name is exact. Reserved
+words are not detected (see [Limits](#limits)).
 
 A reference to a CTE or subquery column is quoted when that column passes a schema column through under its
 own name (a bare column or a `*`), because its name is then the stored spelling; a name the query defines (a
@@ -530,9 +531,15 @@ reported as `identifier_case` errors. Other errors, such as `unknown_value` or `
 rewrite. Without a schema, `corrected_sql` is the query as given.
 
 The security policies always run on the query as written, and `check()` and `Guardrails` also run them on
-`corrected_sql`; if it failed them, it would be dropped like a refused rewrite. With `auto_quote=False`,
-`corrected_sql` is `None` and results are as they were before the option existed. On a lineage you already
-have, `sql_guardrails.quoting.quote_identifiers(lineage, schema)` returns the same rewrite.
+`corrected_sql`; if it failed them, it would be dropped like a refused rewrite. On a lineage you already have,
+`sql_guardrails.quoting.quote_identifiers(lineage, schema)` returns the same rewrite.
+
+**Auto-quoting is on by default.** With a schema, a name that must be spelled exactly and is written otherwise
+is fixed in `corrected_sql` instead of being reported as an `identifier_case` error, so such a query now passes;
+run `corrected_sql`, not the query as given. Names inferred from their spelling (see the table above) are fixed
+too, which no `identifier_case` check ever reported. `Column.case_sensitive` and `Table.case_sensitive` default
+to `None` (unset) instead of `False`. Pass `auto_quote=False` to keep the query as written: `corrected_sql` is
+then `None` and every issue is reported exactly as without the option.
 
 ## Rejecting `SELECT *`
 
@@ -708,7 +715,10 @@ Read these before relying on the library for safety.
   treated as one; the first wins.
 - **Auto-quoting gaps.** It refuses (and reports as without it) when a name that needs quotes appears in a
   `JOIN ... USING` list or in a reference the lineage cannot trace, and when a BigQuery name is written as one
-  backticked path (`` `project.dataset.Table` ``). Schema and database names are never quoted.
+  backticked path (`` `project.dataset.Table` ``). Schema and database names are never quoted. Column names
+  that are reserved words are not quoted, because sqlglot has no reserved-word list for these dialects:
+  `SELECT user FROM accounts` passes unchanged in Postgres, which reads `user` as `CURRENT_USER`, and
+  `SELECT order FROM accounts` passes although Postgres rejects it.
 - **Suggestions are heuristics** (case-only differences, prefixes, word initials, then string similarity). They
   can miss, as in `'USA'` against `'United States'` above, or suggest the wrong value. Nothing here has been
   measured for accuracy on real LLM output.

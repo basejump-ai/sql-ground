@@ -85,4 +85,4 @@ def test_top_level_functions_do_not_hide_the_modules() -> None:
     assert callable(sql_guardrails.validate.validate) and callable(sql_guardrails.lineage.analyze)
     from sql_guardrails import validate
 
-    assert validate is sql_guardrails.validate  # the module, as before
+    assert validate is sql_guardrails.validate  # the module

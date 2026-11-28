@@ -193,3 +193,11 @@ def test_bigquery_backticked_path_is_not_rewritten() -> None:
 def test_schema_names_are_not_quoted() -> None:
     schema = Schema.from_dict({"schemas": {"App": {"tables": {"Orders": {"columns": {"id": "int"}}}}}})
     assert check("SELECT id FROM App.Orders", "postgres", schema).corrected_sql == 'SELECT id FROM App."Orders"'
+
+
+def test_reserved_words_are_not_quoted() -> None:
+    schema = Schema.from_dict({"tables": {"accounts": {"columns": {"user": "text", "order": "integer"}}}})
+    # Postgres reads the first as CURRENT_USER and rejects the second; neither is detected.
+    for sql in ["SELECT user FROM accounts", "SELECT order FROM accounts"]:
+        result = check(sql, "postgres", schema)
+        assert result.ok and result.corrected_sql == sql

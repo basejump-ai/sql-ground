@@ -161,6 +161,57 @@ def test_nothing_is_inferred_where_names_are_not_folded(dialect: str, sql: str, 
     assert corrected(sql, dialect) == sql
 
 
+MORE_FOLDING_CASES = [
+    # offsets are character offsets, also after non-ASCII text; line endings are kept
+    ("SELECT 'héllo 😀' AS x, CustomerID FROM Orders", 'SELECT \'héllo 😀\' AS x, "CustomerID" FROM "Orders"'),
+    ("SELECT\r\n  CustomerID\r\nFROM Orders\r\n", 'SELECT\r\n  "CustomerID"\r\nFROM "Orders"\r\n'),
+    (
+        "SELECT CustomerID, ROW_NUMBER() OVER (PARTITION BY CustomerID ORDER BY OrderID DESC) AS rn FROM Orders",
+        'SELECT "CustomerID", ROW_NUMBER() OVER (PARTITION BY "CustomerID" ORDER BY "OrderID" DESC) AS rn '
+        'FROM "Orders"',
+    ),
+    (
+        "WITH a AS (SELECT CustomerID FROM Orders), b AS (SELECT * FROM a), c AS (SELECT b.CustomerID FROM b) "
+        "SELECT CustomerID FROM c",
+        'WITH a AS (SELECT "CustomerID" FROM "Orders"), b AS (SELECT * FROM a), c AS (SELECT b."CustomerID" FROM b) '
+        'SELECT "CustomerID" FROM c',
+    ),
+    (
+        "SELECT CustomerID FROM Orders WHERE OrderID = (SELECT MAX(OrderID) FROM Orders)",
+        'SELECT "CustomerID" FROM "Orders" WHERE "OrderID" = (SELECT MAX("OrderID") FROM "Orders")',
+    ),
+    ('SELECT "CUSTOMERID" FROM Orders', 'SELECT "CustomerID" FROM "Orders"'),
+]
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "snowflake"])
+@pytest.mark.parametrize(("sql", "expected"), MORE_FOLDING_CASES)
+def test_more_round_trips(dialect: str, sql: str, expected: str) -> None:
+    assert corrected(sql, dialect) == expected
+
+
+def test_lateral_and_casts_in_postgres() -> None:
+    sql = (
+        "SELECT o.CustomerID::text FROM Orders AS o, LATERAL (SELECT o2.OrderID FROM Orders o2 "
+        "WHERE o2.CustomerID = o.CustomerID LIMIT 1) l"
+    )
+    assert corrected(sql, "postgres") == (
+        'SELECT o."CustomerID"::text FROM "Orders" AS o, LATERAL (SELECT o2."OrderID" FROM "Orders" o2 '
+        'WHERE o2."CustomerID" = o."CustomerID" LIMIT 1) l'
+    )
+
+
+def test_snowflake_lateral_column_alias() -> None:
+    sql = (
+        "SELECT CustomerID AS c, c + 1 AS d FROM Orders "
+        "QUALIFY ROW_NUMBER() OVER (PARTITION BY c ORDER BY OrderID) = 1"
+    )
+    assert corrected(sql, "snowflake") == (
+        'SELECT "CustomerID" AS c, c + 1 AS d FROM "Orders" '
+        'QUALIFY ROW_NUMBER() OVER (PARTITION BY c ORDER BY "OrderID") = 1'
+    )
+
+
 def test_no_change_is_byte_identical_and_reports_nothing() -> None:
     sql = "SELECT\tc.name\n  FROM app.customers   c -- trailing comment\n"
     result = check(sql, "postgres", SCHEMA)
@@ -315,7 +366,7 @@ def test_non_error_issues_do_not_stop_the_rewrite() -> None:
 # The convenience API
 
 
-def test_off_is_exactly_the_previous_behaviour() -> None:
+def test_off_leaves_corrected_sql_unset() -> None:
     sql = "SELECT CustomerID FROM Orders"
     result = check(sql, "postgres", SCHEMA, auto_quote=False)
     assert result.ok and result.corrected_sql is None and result.fixes == [] and result.correction_skipped is None

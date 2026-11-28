@@ -921,23 +921,8 @@ def _alias_tables(tree: exp.Expr) -> None:
             node.set("alias", exp.TableAlias(this=exp.to_identifier(node.name, quoted=True)))
 
 
-def _fold_generated_aliases(tree: exp.Expr) -> None:
-    """Fold the table aliases qualify generated, and the qualifiers it pointed at them, like every written
-    identifier. Otherwise dialects that upper-case unquoted names (Snowflake) give a generated alias
-    ``ORDERS`` that a written ``orders.id`` no longer matches."""
-    for identifier in tree.find_all(exp.Identifier):
-        if _original(identifier) is not None:
-            continue
-        parent = identifier.parent
-        if (isinstance(parent, exp.TableAlias) and isinstance(parent.parent, exp.Table)) or (
-            isinstance(parent, exp.Column) and identifier.arg_key == "table"
-        ):
-            identifier.set("this", identifier.name.casefold())
-            identifier.set("quoted", True)
-
-
 def _qualify(tree: exp.Expr, dialect: str, mapping: MappingSchema, qualify_columns: bool) -> exp.Expr:
-    qualified = qualify(
+    return qualify(
         tree,
         dialect=dialect,
         schema=mapping,
@@ -946,8 +931,6 @@ def _qualify(tree: exp.Expr, dialect: str, mapping: MappingSchema, qualify_colum
         quote_identifiers=False,
         identify=False,
     )
-    _fold_generated_aliases(qualified)
-    return qualified
 
 
 def analyze(sql: str, dialect: str, schema: Schema | None = None) -> QueryLineage:
