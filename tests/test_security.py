@@ -42,6 +42,13 @@ ALLOWED = {
         "SELECT DISTINCT LOWER(sales.customers.name) FROM sales.customers "
         "WHERE LOWER(sales.customers.name) LIKE '%acme%' LIMIT 100000"
     ),
+    "line_comment_starting_with_bang": "SELECT 1 -- ! important",
+    "block_comment_with_bang_after_space": "SELECT 1 /* ! important */",
+    "block_comment_with_bang_after_newline": "SELECT 1 /*\n! important */",
+    "executable_comment_in_literal": "SELECT '/*! DROP TABLE t */' AS note",
+    "column_with_nextval_in_name": "SELECT o.nextval_id, o.next_value FROM sales.orders o",
+    "unqualified_nextval_column": "SELECT nextval FROM sales.orders",
+    "lock_named_columns": "SELECT o.get_lock_ct, o.pg_advisory_lock FROM sales.orders o",
 }
 
 REJECTED = {
@@ -85,9 +92,13 @@ REJECTED = {
     "explain_analyze_delete": "EXPLAIN ANALYZE DELETE FROM sales.customers",
     "vacuum": "VACUUM",
     "values": "VALUES (1)",
-    "mysql_executable_comment": "SELECT 1 /*! INTO OUTFILE '/tmp/x' */",
     "function_that_runs_sql": "SELECT * FROM OPENQUERY(srv, 'DELETE FROM t')",
     "function_with_side_effects": "SELECT setval('sales.seq', 1)",
+    "advisory_lock": "SELECT pg_advisory_lock(1)",
+    "try_advisory_xact_lock": "SELECT pg_try_advisory_xact_lock(1, 2) FROM sales.customers",
+    "large_object_write": "SELECT lowrite(0, 'x')",
+    "named_lock": "SELECT GET_LOCK('guardrails', 10)",
+    "notify": "SELECT pg_notify('channel', 'payload')",
     "function_that_reads_server_files": "SELECT pg_read_file('/etc/passwd')",
     "mysql_load_file": "SELECT LOAD_FILE('/etc/passwd')",
     "unparseable": "SELEC id FRM sales.customers",
@@ -150,7 +161,6 @@ def test_rejection_message_explains_how_to_fix() -> None:
         ("SELECT 1; SELECT 2", IssueCode.MULTIPLE_STATEMENTS),
         ("DELETE FROM t", IssueCode.NOT_A_QUERY),
         ("WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d", IssueCode.FORBIDDEN_OPERATION),
-        ("SELECT 1 /*! INTO OUTFILE '/tmp/x' */", IssueCode.EXECUTABLE_COMMENT),
         ("SELECT dblink('db', 'DELETE FROM t')", IssueCode.DENIED_FUNCTION),
         ("SELECT 'unterminated", IssueCode.PARSE_ERROR),
     ],
@@ -158,6 +168,18 @@ def test_rejection_message_explains_how_to_fix() -> None:
 def test_issue_codes(sql: str, code: IssueCode) -> None:
     result = check_security(sql, "postgres")
     assert result.codes() == [code]
+
+
+@pytest.mark.parametrize(
+    ("sql", "code"),
+    [
+        ("SELECT 1 /*! INTO OUTFILE '/tmp/x' */", IssueCode.EXECUTABLE_COMMENT),
+        ("SELECT 1 --1 FOR UPDATE", IssueCode.EXECUTABLE_COMMENT),
+        ("SELECT 'unterminated", IssueCode.PARSE_ERROR),
+    ],
+)
+def test_mysql_issue_codes(sql: str, code: IssueCode) -> None:
+    assert check_security(sql, "mysql").codes() == [code]
 
 
 @pytest.mark.parametrize(
@@ -238,3 +260,131 @@ def test_unknown_dialect_raises() -> None:
         ensure_read_only("SELECT 1", "not-a-dialect")
     with pytest.raises(UnsupportedDialectError):
         check_security("SELECT 1", "")
+
+
+# MySQL and the dialects sqlglot derives from it
+MYSQL_DIALECTS = ["mysql", "doris", "singlestore", "starrocks"]
+
+EXECUTABLE_COMMENTS = {
+    "versioned": "SELECT 1 /*!50000 DROP TABLE t */",
+    "unversioned": "SELECT 1 /*! INTO OUTFILE '/tmp/x' */",
+    "no_space": "SELECT 1 /*!50000INTO OUTFILE '/tmp/x'*/",
+    "empty": "SELECT 1 /*!*/",
+    "mariadb": "SELECT 1 /*M!100100 , SLEEP(10) */",
+    "after_harmless_comments": "SELECT 1 -- ! fine\n/* ! fine */ /*!50000 DROP TABLE t */",
+    "multiline": "SELECT 1 /*!50000\nDROP TABLE t\n*/",
+    "before_the_query": "/*!50000 DELETE FROM t*/ SELECT 1",
+    "after_the_semicolon": "SELECT 1; /*! DELETE FROM t */",
+}
+
+
+@pytest.mark.parametrize("dialect", MYSQL_DIALECTS)
+@pytest.mark.parametrize("sql", EXECUTABLE_COMMENTS.values(), ids=EXECUTABLE_COMMENTS.keys())
+def test_executable_comments_are_rejected_on_mysql_dialects(dialect: str, sql: str) -> None:
+    with pytest.raises(ReadOnlySQLError, match="Executable comments") as exc_info:
+        ensure_read_only(sql, dialect)
+    assert exc_info.value.code == IssueCode.EXECUTABLE_COMMENT.value
+
+
+@pytest.mark.parametrize("dialect", [dialect for dialect in DIALECTS if dialect not in MYSQL_DIALECTS])
+@pytest.mark.parametrize("sql", ["SELECT 1 /*!50000 note */", "SELECT 1 /*M! note */", "SELECT 1 --1"])
+def test_mysql_comment_syntax_is_an_ordinary_comment_elsewhere(dialect: str, sql: str) -> None:
+    ensure_read_only(sql, dialect)
+
+
+# MySQL reads -- as two minus signs unless whitespace or a control character follows, so it runs what sqlglot
+# sees as a comment.
+MYSQL_DASHES_WITHOUT_SPACE = {
+    "lock": "SELECT id FROM sales.a WHERE id = 1 --1 FOR UPDATE",
+    "into_outfile": "SELECT 1 --1 INTO OUTFILE '/tmp/x'",
+    "arithmetic": "SELECT 5--2",
+    "after_real_comment": "SELECT 1 -- fine\n--1 FOR UPDATE",
+    "before_the_query": "--1 FOR UPDATE\nSELECT 1",
+    "after_the_semicolon": "SELECT 1;\n--1 FOR UPDATE",
+    # MySQL looks at one byte, so a Unicode space does not start a comment
+    "non_breaking_space": "SELECT 1 --\u00a0x FOR UPDATE",
+    "ideographic_space": "SELECT 1 --\u3000x FOR UPDATE",
+}
+
+MYSQL_DASH_COMMENTS = {
+    "space": "SELECT 1 -- note",
+    "tab": "SELECT 1 --\tnote",
+    "empty_line": "SELECT 1 --\nFROM sales.a",
+    "windows_line_end": "SELECT 1 --\r\nFROM sales.a",
+    "control_character": "SELECT 1 --\x01note",
+    "end_of_query": "SELECT 1 --",
+    "spaced_minus_signs": "SELECT 5 - -2",
+    "dashes_in_literal": "SELECT '--1 FOR UPDATE' AS note",
+    "block_comment": "SELECT 1 /*1 FOR UPDATE*/",
+    "hash_comment": "SELECT 1 #1 FOR UPDATE",
+}
+
+
+@pytest.mark.parametrize("dialect", MYSQL_DIALECTS)
+@pytest.mark.parametrize("sql", MYSQL_DASHES_WITHOUT_SPACE.values(), ids=MYSQL_DASHES_WITHOUT_SPACE.keys())
+def test_dashes_without_a_space_are_rejected_on_mysql_dialects(dialect: str, sql: str) -> None:
+    with pytest.raises(ReadOnlySQLError, match="-- comment") as exc_info:
+        ensure_read_only(sql, dialect)
+    assert exc_info.value.code == IssueCode.EXECUTABLE_COMMENT.value
+
+
+@pytest.mark.parametrize("dialect", MYSQL_DIALECTS)
+@pytest.mark.parametrize("sql", MYSQL_DASH_COMMENTS.values(), ids=MYSQL_DASH_COMMENTS.keys())
+def test_ordinary_comments_pass_on_mysql_dialects(dialect: str, sql: str) -> None:
+    if dialect == "starrocks" and sql == MYSQL_DASH_COMMENTS["hash_comment"]:
+        # sqlglot does not read # as a comment in StarRocks, so the query does not parse and is rejected
+        with pytest.raises(ReadOnlySQLError, match="could not be parsed"):
+            ensure_read_only(sql, dialect)
+        return
+    ensure_read_only(sql, dialect)
+
+
+SEQUENCE_NEXTVAL = {
+    "qualified": "SELECT s.nextval",
+    "upper_case": "SELECT S.NEXTVAL",
+    "fully_qualified": "SELECT db.sales.seq.nextval",
+    "deeply_qualified": "SELECT a.b.c.seq.NextVal",
+    "quoted": 'SELECT "seq"."NEXTVAL"',
+    "in_subquery": "SELECT id FROM sales.a WHERE id > (SELECT s.nextval)",
+    "from_table": "SELECT s.nextval FROM sales.orders",
+}
+
+
+@pytest.mark.parametrize("dialect", ["snowflake", "oracle"])
+@pytest.mark.parametrize("sql", SEQUENCE_NEXTVAL.values(), ids=SEQUENCE_NEXTVAL.keys())
+def test_sequence_nextval_is_rejected(dialect: str, sql: str) -> None:
+    result = check_security(sql, dialect)
+    assert result.codes() == [IssueCode.DENIED_FUNCTION]
+    assert result.issues[0].identifier == "nextval"
+    assert "NEXTVAL" in result.issues[0].message
+
+
+def test_snowflake_nextval_from_generator_is_rejected() -> None:
+    with pytest.raises(ReadOnlySQLError, match="NEXTVAL"):
+        ensure_read_only("SELECT s.nextval FROM TABLE(GENERATOR(ROWCOUNT => 3))", "snowflake")
+
+
+def test_sequence_nextval_follows_the_denylist() -> None:
+    ensure_read_only("SELECT s.nextval", "snowflake", denied_functions=[])
+    ensure_read_only("SELECT s.currval FROM dual", "oracle")
+
+
+def test_nextval_column_is_allowed_where_it_is_not_a_sequence_read() -> None:
+    """Only Snowflake and Oracle read a sequence with seq.NEXTVAL; elsewhere it is a column with that name."""
+    for dialect in ["postgres", "redshift", "duckdb", "mysql", "tsql"]:
+        ensure_read_only("SELECT o.nextval FROM sales.orders o", dialect)
+
+
+@pytest.mark.parametrize("dialect", ["tsql", "oracle"])
+def test_next_value_for_is_rejected(dialect: str) -> None:
+    result = check_security("SELECT NEXT VALUE FOR dbo.seq", dialect)
+    assert result.codes() == [IssueCode.DENIED_FUNCTION]
+    assert result.issues[0].identifier == "next_value_for"
+
+
+@pytest.mark.parametrize("name", sorted(DEFAULT_DENIED_FUNCTIONS - {"next_value_for"}))
+def test_every_default_denied_function_is_rejected(name: str) -> None:
+    dialect = "snowflake" if name.startswith("system$") else "postgres"
+    result = check_security(f"SELECT {name}(1) FROM sales.customers", dialect)
+    assert result.codes() == [IssueCode.DENIED_FUNCTION]
+    assert result.issues[0].identifier == name

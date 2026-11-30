@@ -16,9 +16,9 @@ What it does, most useful first:
   `'calif'` → `'California'`, `'canceled'` → `'cancelled'`. Known values come from your schema file or from a
   callback that queries your own database.
 - **Read-only enforcement.** Exactly one SELECT-style statement, with no write, DDL or session-changing operation
-  anywhere in the tree (including data-modifying CTEs and `SELECT ... INTO`), no MySQL executable comments, and
-  no calls to a denylist of built-ins that run SQL or change server state. Anything that does not parse is
-  rejected.
+  anywhere in the tree (including data-modifying CTEs and `SELECT ... INTO`), no MySQL executable comments or
+  other text MySQL runs but sqlglot reads as a comment, and no calls to a denylist of built-ins that run SQL or
+  change server state. Anything that does not parse is rejected.
 - **Predicate-level lineage.** For every column reference: the physical `schema.table.column` it comes from
   (through aliases, CTEs, subqueries, `UNION` branches and expression aliases), where it is used, and for
   comparisons the operator, literal values, casts and wrapping functions.
@@ -182,13 +182,24 @@ Rejected: more than one statement, empty input, anything that does not parse, an
 DDL, `TRUNCATE`, `COMMENT`, `GRANT`/`REVOKE`, `SELECT ... INTO`, `FOR UPDATE`/`FOR SHARE`, `SET`, `USE`,
 transactions, `CALL`/`EXEC`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `ANALYZE`, `VACUUM`, `VALUES` as a statement,
 `PRAGMA`, `KILL`, `PUT`/`GET`, `UNLOAD`, and anything else sqlglot can only parse as an opaque command.
+In Snowflake and Oracle, reading `seq.NEXTVAL` is rejected too, because it advances the sequence; in other
+dialects that is an ordinary column reference.
 `SHOW`, `DESCRIBE` and `EXPLAIN` are rejected on purpose: they are not data queries, `EXPLAIN ANALYZE` executes
 its statement, and an agent can be given the schema another way.
 
 The default denylist covers functions that run SQL from a string (`dblink`, `openquery`, `openrowset`,
-`query_to_xml`, ...), change server or session state (`setval`, `nextval`, `set_config`,
-`pg_terminate_backend`, Snowflake `system$cancel_*`/`system$abort_*`, ...), or read server files
-(`pg_read_file`, `pg_ls_dir`, MySQL `load_file`, ...). See `DEFAULT_DENIED_FUNCTIONS` for the full list.
+`query_to_xml`, ...), change server or session state (`setval`, `nextval`, `NEXT VALUE FOR`, `set_config`,
+`pg_terminate_backend`, Postgres large-object writes, statistics resets, replication and backup control,
+Snowflake `system$cancel_*`/`system$abort_*` and pipe, task and account settings, ...), take locks that can block
+other sessions (Postgres `pg_advisory_*`, MySQL `get_lock`, ...), notify listeners (`pg_notify`), or read or
+write server files (`pg_read_file`, `pg_ls_dir`, `pg_file_write`, MySQL `load_file`, ...). See
+`DEFAULT_DENIED_FUNCTIONS` for the full list.
+
+Comments are only treated specially in MySQL and the dialects sqlglot derives from it (Doris, SingleStore and
+StarRocks). There, executable comments (`/*! ... */`, `/*M! ... */`) are rejected, because MySQL runs their
+contents, and so is `--` followed by anything other than a space or control character, because MySQL reads that
+as two minus signs and runs the rest of the line. A comment that merely starts with `!`, such as `-- ! note` or
+`/* ! note */`, is an ordinary comment and is allowed, as is the `/*!` syntax in every other dialect.
 
 ## `sql_guardrails.lineage`
 
