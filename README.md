@@ -27,6 +27,9 @@ What it does, most useful first:
 - **Auto-quoting (on by default).** Names the database only finds spelled exactly, such as a Postgres column
   created as `"CustomerID"`, are quoted for you in `result.corrected_sql`, changing nothing else in the text.
 - **Optional `SELECT *` rejection**, with the table's columns listed so the model can name them.
+- **Query comparison.** Whether two queries are identical, only reordered, share a table or are unrelated,
+  ignoring alias names and, optionally, every `WHERE` clause: for spotting an agent that repeats itself and for
+  matching a new query to a verified one that differs only in its filters.
 
 It never connects to a database and has no LLM client. Runtime dependencies are
 [sqlglot](https://github.com/tobymao/sqlglot) and PyYAML.
@@ -457,6 +460,83 @@ The SQL query has 1 problem. Fix every one and write the whole query again.
 - In WHERE, `leads.company` is compared with 'Wayne Enterprises', which does not match any value in the database, so the query will return no rows for it. Values found in the database: 'Acme Corp', 'ACME Inc.', 'Globex', 'Initech', 'Umbrella Health'.
 ```
 
+## Comparing two queries
+
+`compare_queries` says how alike two queries are. Two uses in an agent: noticing that the model wrote the same
+query again, and deciding whether a new query has the same shape as one a person already verified, apart from
+its filter values.
+
+```python
+from sql_guardrails import compare_queries
+
+previous = "SELECT o.region, SUM(o.amount) AS total FROM sales.orders o WHERE o.status = 'open' GROUP BY o.region"
+candidates = [
+    "select x.region, sum(x.amount) as revenue from sales.orders x where x.status = 'open' group by x.region",
+    "SELECT SUM(o.amount) AS total, o.region FROM sales.orders o WHERE o.status = 'open' GROUP BY o.region",
+    "SELECT o.region, SUM(o.amount) AS total FROM sales.orders o WHERE o.status = 'shipped' GROUP BY o.region",
+    "SELECT name FROM sales.customers",
+]
+for sql in candidates:
+    print(compare_queries(previous, sql, "postgres").value)
+
+# Same shape, different filter: still matches a verified query once WHERE is ignored.
+print(compare_queries(previous, candidates[2], "postgres", ignore_where=True).value)
+```
+
+```text
+identical
+equivalent
+similar
+different
+identical
+```
+
+`compare_queries(sql_a, sql_b, dialect, *, ignore_where=False)` returns a `QuerySimilarity` (a `str` enum),
+checked in this order:
+
+- `identical` (`IDENTICAL`): no difference after canonicalising both queries. They can still differ in alias
+  names (so in output column names), in quoting or identifier case the dialect ignores, in comments and in
+  formatting.
+- `equivalent` (`EQUIVALENT`): the only differences are children listed in another order where the order does
+  not change the rows: the select list (so the column order can differ), `AND`/`OR` operands, the two sides of
+  `=`, `<>` and `*`, `IN` lists and `GROUP BY` keys. Swapping `a - b`, `x > 1` or `ORDER BY` keys is a real
+  difference.
+- `similar` (`SIMILAR`): any other difference, when the queries read at least one table in common.
+- `different` (`DIFFERENT`): no table in common.
+
+So "the same query again" is `identical` or `equivalent`, and "same shape as a verified query" is `identical`
+with `ignore_where=True`.
+
+How queries are canonicalised:
+
+- **Aliases.** Table aliases, derived-table aliases and CTE names are replaced by a label for what they refer
+  to, and every reference that sqlglot's scope analysis binds to them (including from correlated subqueries)
+  gets the same label. Column aliases get a label made from the aliased expression, and references to them
+  from an outer query, or as a bare name in `ORDER BY`, are relabelled too. `SELECT o.id FROM sales.orders o`
+  and `SELECT orders.id FROM sales.orders` are identical. A name is never merged with a different name: an
+  unqualified column is only traced into a CTE or derived table when every source in its `FROM` is one whose
+  columns are all known, and what cannot be traced is compared as written.
+- **Identifiers** are compared the way the dialect looks them up: Postgres folds unquoted names to lower case
+  and Snowflake to upper case, so `Region` and `"region"` are the same Postgres column but `"Region"` is not;
+  case-insensitive dialects (DuckDB, T-SQL, ...) ignore case and quotes; MySQL and BigQuery column names are
+  case-insensitive while their table names are compared exactly. **String literals are always compared
+  exactly.**
+- **Tables** are the physical tables read anywhere in the query; CTE names are not tables. Two names are the
+  same table when every part both spell out agrees: `orders` matches `sales.orders`, but `sales.orders` does
+  not match `crm.orders`.
+- **`ignore_where=True`** removes the `WHERE` clause of every `SELECT` (top level, CTEs, derived tables and
+  subqueries), with everything inside it, from both queries before comparing. Only `WHERE`: `JOIN ... ON`,
+  `HAVING`, `QUALIFY`, aggregate `FILTER (WHERE ...)` and `LIMIT` are still compared, so a filter moved into
+  `ON` or `HAVING` is a difference. Two queries that differ only in their `WHERE` clauses are `identical`
+  however different those clauses are, including subqueries in them that read other tables.
+
+Unknown dialects raise `UnsupportedDialectError`. Empty input, SQL that does not parse, more than one statement
+and anything that is not a query raise `AnalysisError`.
+
+This is a syntactic comparison. `identical` and `equivalent` do not prove that two queries return the same rows,
+and two queries that do (`a + b` and `b + a`, a join written two ways, `IN` versus `EXISTS`) can be `similar`.
+When the canonical form cannot tell, the label errs towards less similar, never towards `identical`.
+
 ## Auto-quoting
 
 On by default. After the checks, every table and column name that refers to a schema identifier which must be
@@ -745,6 +825,12 @@ Read these before relying on the library for safety.
   that are reserved words are not quoted, because sqlglot has no reserved-word list for these dialects:
   `SELECT user FROM accounts` passes unchanged in Postgres, which reads `user` as `CURRENT_USER`, and
   `SELECT order FROM accounts` passes although Postgres rejects it.
+- **Query comparison is syntactic.** Labels come from sqlglot's syntax trees and edit script, not from running
+  or reasoning about the queries. Not relabelled, so compared as written: aliases with a column list
+  (`AS s(a, b)`), `UNNEST`, `VALUES` and `LATERAL` aliases, and column aliases referred to from `WHERE`,
+  `GROUP BY`, `HAVING` or later in the same select list. Listing CTEs, derived tables or self-joined tables in
+  another order, or a BigQuery path in one pair of backticks versus separate ones, gives a less similar label
+  than the queries deserve. Nothing here has been measured on real LLM output.
 - **Suggestions are heuristics** (case-only differences, prefixes, word initials, then string similarity). They
   can miss, as in `'USA'` against `'United States'` above, or suggest the wrong value. Nothing here has been
   measured for accuracy on real LLM output.
