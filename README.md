@@ -1,7 +1,5 @@
 # sql-guardrails
 
-[![CI](https://github.com/basejump-ai/sql-guardrails/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/basejump-ai/sql-guardrails/actions/workflows/ci.yml)
-
 Check the SQL an LLM writes before you run it.
 
 If you are building a text-to-SQL agent, the model's SQL fails in predictable ways. It filters on values that
@@ -850,8 +848,8 @@ python3 -m venv .venv
 
 `pytest --cov` prints the lines and branches the tests do not reach; add `--cov-report=html` for a browsable
 report in `htmlcov/`. CI (`.github/workflows/ci.yml`) runs the same pre-commit hooks and mypy, and the tests with
-coverage on Python 3.10 to 3.13, on every pull request and every push to `main`. It fails if coverage drops below
-the threshold set there.
+coverage on Python 3.10 to 3.13, on every pull request and before a release is published. It fails if coverage
+drops below the threshold set there.
 
 The tests run offline and include `tests/test_readme.py`, which runs every Python example in this README and
 compares the output with what is shown here. `tests/test_limits.py` pins the limits above, so a change that
