@@ -6,7 +6,7 @@ from collections.abc import Iterable
 
 import pytest
 
-from sql_guardrails import CheckFailedError, Guardrails, IssueCode, Schema, check
+from sql_guardrails import CheckFailedError, CheckResult, Guardrails, IssueCode, Schema, Severity, check
 from sql_guardrails.issues import Issue
 from sql_guardrails.lineage import SourceColumn
 from sql_guardrails.security import ReadOnlyPolicy
@@ -86,3 +86,34 @@ def test_top_level_functions_do_not_hide_the_modules() -> None:
     from sql_guardrails import validate
 
     assert validate is sql_guardrails.validate  # the module
+
+
+def test_without_auto_quote_nothing_is_rewritten_or_skipped(sales_schema: Schema) -> None:
+    too_long = check("SELECT id FROM sales.orders", "postgres", sales_schema, max_query_length=5, auto_quote=False)
+    assert too_long.codes() == [IssueCode.QUERY_TOO_LONG]
+    assert too_long.corrected_sql is None and too_long.correction_skipped is None
+    unsafe = check("DELETE FROM sales.orders", "postgres", sales_schema, auto_quote=False)
+    assert unsafe.codes() == [IssueCode.NOT_A_QUERY]
+    assert unsafe.corrected_sql is None and unsafe.correction_skipped is None
+    no_schema = check("SELECT id FROM t", "postgres", auto_quote=False)
+    assert no_schema.ok and no_schema.lineage is not None
+    assert no_schema.corrected_sql is None and no_schema.correction_skipped is None
+
+
+def test_feedback_lists_errors_then_notes() -> None:
+    error = Issue(code=IssueCode.UNKNOWN_TABLE, message="Table `x` does not exist.")
+    note = Issue(code=IssueCode.UNRESOLVED_COLUMN, message="Column `y` was not checked.", severity=Severity.WARNING)
+    result = CheckResult(sql="SELECT y FROM x", dialect="postgres")
+    result.extend([error, note, error])
+    assert result.issues == [error, note]
+    assert result.errors == [error] and result.warnings == [note]
+    assert result.feedback() == (
+        "The SQL query has 1 problem. Fix every one and write the whole query again.\n"
+        "- Table `x` does not exist.\n"
+        "\n"
+        "Notes:\n"
+        "- Column `y` was not checked."
+    )
+    assert result.feedback(include_warnings=False) == (
+        "The SQL query has 1 problem. Fix every one and write the whole query again.\n- Table `x` does not exist."
+    )

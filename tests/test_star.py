@@ -130,3 +130,15 @@ def test_unparseable_sql_gives_no_star_issue(sales_schema: Schema) -> None:
     assert validate_sql("SELECT * FROM (", "postgres", sales_schema, reject_star=True).codes() == [
         IssueCode.UNANALYSABLE
     ]
+
+
+def test_star_over_a_table_missing_from_the_schema(sales_schema: Schema) -> None:
+    [issue] = star_issues("SELECT * FROM sales.nope", "postgres", sales_schema)
+    assert issue.code is IssueCode.SELECT_STAR
+    assert issue.suggestions == ()
+    assert "The columns of" not in issue.message
+
+
+def test_identical_stars_are_reported_once() -> None:
+    issues = star_issues("SELECT * FROM a UNION ALL SELECT * FROM a", "postgres")
+    assert [issue.identifier for issue in issues] == ["*"]
