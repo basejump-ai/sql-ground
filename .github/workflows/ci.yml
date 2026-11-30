@@ -1,8 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
   # Lets publish.yml run the same checks before it uploads a release.
   workflow_call:
@@ -11,7 +9,7 @@ permissions:
   contents: read
 
 concurrency:
-  # A newer push to the same pull request cancels the run it supersedes; runs on main always finish.
+  # A newer push to the same pull request cancels the run it supersedes; a run for a release always finishes.
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
