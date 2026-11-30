@@ -398,3 +398,11 @@ def test_unqualified_column_found_in_a_derived_table_next_to_an_unknown_table(sa
     assert [ref.unresolved for ref in lineage.columns if ref.sql == "x" and ref.usage is Usage.WHERE] == [
         "untraceable"
     ]
+
+
+def test_unknown_table_name_as_qualifier(sales_schema: Schema) -> None:
+    lineage = analyze("SELECT unknown_t.a FROM unknown_t, sales.orders", "postgres", sales_schema)
+    [ref] = lineage.columns
+    assert sources(ref) == ["unknown_t.a"]
+    # Only the schema table's name is a spelling target; the unknown table and its qualifier are not.
+    assert [(target.name, target.location) for target in lineage.spelling_targets] == [("orders", "FROM")]
