@@ -16,11 +16,16 @@ Two ways to use it:
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from itertools import pairwise
 from typing import Protocol
 
 import sqlglot
 from sqlglot import errors as sqlglot_errors
 from sqlglot import exp
+from sqlglot.dialects.dialect import Dialect
+from sqlglot.dialects.mysql import MySQL
+from sqlglot.dialects.oracle import Oracle
+from sqlglot.dialects.snowflake import Snowflake
 
 from sql_guardrails._dialects import get_dialect
 from sql_guardrails.errors import ReadOnlySQLError
@@ -92,6 +97,8 @@ DEFAULT_DENIED_FUNCTIONS: frozenset[str] = frozenset(
         # Postgres: run a statement given as text
         "dblink",
         "dblink_exec",
+        "dblink_open",
+        "dblink_send_query",
         "query_to_xml",
         "query_to_xmlschema",
         "query_to_xml_and_xmlschema",
@@ -106,9 +113,62 @@ DEFAULT_DENIED_FUNCTIONS: frozenset[str] = frozenset(
         "lo_import",
         "lo_export",
         "lo_unlink",
+        "lo_creat",
         "lo_create",
         "lo_from_bytea",
         "lo_put",
+        "lo_truncate",
+        "lo_truncate64",
+        "lowrite",
+        # Postgres: take or release advisory locks, which can block other sessions
+        "pg_advisory_lock",
+        "pg_advisory_lock_shared",
+        "pg_advisory_xact_lock",
+        "pg_advisory_xact_lock_shared",
+        "pg_try_advisory_lock",
+        "pg_try_advisory_lock_shared",
+        "pg_try_advisory_xact_lock",
+        "pg_try_advisory_xact_lock_shared",
+        "pg_advisory_unlock",
+        "pg_advisory_unlock_shared",
+        "pg_advisory_unlock_all",
+        # Postgres: notify listeners, write to the WAL, reset statistics, or manage replication and backups
+        "pg_notify",
+        "pg_logical_emit_message",
+        "pg_stat_reset",
+        "pg_stat_reset_shared",
+        "pg_stat_statements_reset",
+        "pg_switch_wal",
+        "pg_create_restore_point",
+        "pg_promote",
+        "pg_create_physical_replication_slot",
+        "pg_create_logical_replication_slot",
+        "pg_drop_replication_slot",
+        "pg_replication_slot_advance",
+        "pg_logical_slot_get_changes",
+        "pg_logical_slot_get_binary_changes",
+        "pg_backup_start",
+        "pg_backup_stop",
+        "pg_start_backup",
+        "pg_stop_backup",
+        "pg_stat_reset_single_table_counters",
+        "pg_stat_reset_single_function_counters",
+        "pg_stat_reset_slru",
+        "pg_stat_reset_replication_slot",
+        "pg_stat_reset_subscription_stats",
+        "pg_copy_physical_replication_slot",
+        "pg_copy_logical_replication_slot",
+        "pg_replication_origin_create",
+        "pg_replication_origin_drop",
+        "pg_replication_origin_advance",
+        "pg_replication_origin_session_setup",
+        "pg_wal_replay_pause",
+        "pg_wal_replay_resume",
+        "pg_import_system_collations",
+        # Postgres adminpack: write, rename or delete files on the server
+        "pg_file_write",
+        "pg_file_rename",
+        "pg_file_unlink",
         # Postgres: read the server's file system
         "pg_read_file",
         "pg_read_binary_file",
@@ -116,11 +176,24 @@ DEFAULT_DENIED_FUNCTIONS: frozenset[str] = frozenset(
         "pg_stat_file",
         # MySQL: read a file on the server
         "load_file",
+        # MySQL: take or release named locks
+        "get_lock",
+        "release_lock",
+        "release_all_locks",
+        # SQL Server and Oracle: NEXT VALUE FOR advances a sequence
+        "next_value_for",
         # Snowflake: cancel or abort other work
         "system$cancel_all_queries",
         "system$cancel_query",
         "system$abort_session",
         "system$abort_transaction",
+        # Snowflake: change pipes, tasks or account settings
+        "system$pipe_force_resume",
+        "system$task_dependents_enable",
+        "system$user_task_cancel_ongoing_executions",
+        "system$enable_behavior_change_bundle",
+        "system$disable_behavior_change_bundle",
+        "system$global_account_set_parameter",
     }
 )
 
@@ -136,19 +209,50 @@ def _parse(sql: str, dialect: str) -> list[exp.Expr]:
     ]
 
 
+def _is_dialect(dialect: str, dialect_type: type[Dialect]) -> bool:
+    """Whether the dialect is ``dialect_type`` or one that sqlglot derives from it."""
+    return isinstance(get_dialect(dialect), dialect_type)
+
+
+_DASH_COMMENT_MESSAGE = "A -- comment must be followed by a space; without one MySQL runs the rest of the line."
+
+
 def _check_comments(sql: str, dialect: str) -> None:
-    """Reject MySQL executable comments (/*! ... */ and /*M! ... */), which MySQL runs as SQL but sqlglot
-    treats as ordinary comments."""
+    """Reject text that MySQL runs as SQL but sqlglot treats as a comment: executable comments (/*! ... */ and
+    /*M! ... */), and anything after a -- that is not followed by whitespace.
+
+    Only MySQL and the dialects sqlglot derives from it (Doris, SingleStore, StarRocks) are checked: elsewhere
+    these are ordinary comments.
+    """
+    if not _is_dialect(dialect, MySQL):
+        return
     try:
         tokens = sqlglot.tokenize(sql, dialect=dialect)
     except sqlglot_errors.TokenError as e:
         raise ReadOnlySQLError(f"The query could not be parsed: {str(e)[:1000]}", IssueCode.PARSE_ERROR.value) from e
+    for token, next_token in pairwise(tokens):
+        # sqlglot reads such a -- as two minus signs in some of these dialects, as MySQL does. It is still
+        # rejected, so the result does not depend on how sqlglot reads it.
+        if (
+            token.token_type == sqlglot.TokenType.DASH
+            and next_token.token_type == sqlglot.TokenType.DASH
+            and next_token.start == token.end + 1
+        ):
+            raise ReadOnlySQLError(_DASH_COMMENT_MESSAGE, IssueCode.EXECUTABLE_COMMENT.value)
     for token in tokens:
         for comment in token.comments or []:
-            if comment.lstrip().startswith(("!", "M!")):
+            # The token keeps only the text inside the comment, so look in the SQL for the opening /* to tell
+            # /*! from a line comment such as "-- !" or a block comment such as "/* ! */", which MySQL ignores.
+            if comment.startswith(("!", "M!")) and f"/*{comment}" in sql:
                 raise ReadOnlySQLError(
                     "Executable comments (/*! ... */) are not allowed.", IssueCode.EXECUTABLE_COMMENT.value
                 )
+            # MySQL starts a comment at -- only when whitespace or a control character follows. Otherwise it
+            # reads two minus signs and runs the rest of the line, which sqlglot has dropped as a comment. MySQL
+            # checks a single byte, so only ASCII whitespace and control characters count: a non-breaking or
+            # other Unicode space does not start a comment there.
+            if comment and ord(comment[0]) > 32 and f"--{comment}" in sql:
+                raise ReadOnlySQLError(_DASH_COMMENT_MESSAGE, IssueCode.EXECUTABLE_COMMENT.value)
 
 
 def function_name(node: exp.Func) -> str:
@@ -156,6 +260,16 @@ def function_name(node: exp.Func) -> str:
     if isinstance(node, exp.Anonymous):
         return node.name.lower()
     return node.sql_name().lower()
+
+
+def _is_sequence_nextval(node: exp.Expr) -> bool:
+    """Whether the node is ``seq.NEXTVAL``, which advances a sequence in Snowflake and Oracle but parses as a
+    column. Elsewhere, such as in Postgres, it is just a column named nextval."""
+    if isinstance(node, exp.Column):
+        return bool(node.table) and node.name.lower() == "nextval"
+    if isinstance(node, exp.Dot):
+        return node.name.lower() == "nextval"
+    return False
 
 
 def _denied(denied_functions: Iterable[str] | None, extra_denied_functions: Iterable[str]) -> frozenset[str]:
@@ -209,6 +323,7 @@ def ensure_read_only(
             IssueCode.NOT_A_QUERY.value,
         )
 
+    check_nextval = "nextval" in denied and (_is_dialect(dialect, Snowflake) or _is_dialect(dialect, Oracle))
     for node in statement.walk():
         if isinstance(node, FORBIDDEN_NODE_TYPES):
             raise ReadOnlySQLError(
@@ -217,6 +332,11 @@ def ensure_read_only(
         if isinstance(node, exp.Func) and function_name(node) in denied:
             raise ReadOnlySQLError(
                 f"The function {function_name(node)} is not allowed.", IssueCode.DENIED_FUNCTION.value
+            )
+        if check_nextval and _is_sequence_nextval(node):
+            raise ReadOnlySQLError(
+                "The function nextval is not allowed: reading seq.NEXTVAL advances the sequence.",
+                IssueCode.DENIED_FUNCTION.value,
             )
     return statement
 
