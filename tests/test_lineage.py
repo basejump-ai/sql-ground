@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from sql_guardrails import AnalysisError, Schema
-from sql_guardrails.lineage import ColumnReference, QueryLineage, Usage, analyze
+from sql_guardrails.lineage import ColumnReference, QueryLineage, SourceColumn, Usage, analyze
 from tests.conftest import DIALECTS
 
 
@@ -266,3 +266,143 @@ def test_table_name_as_qualifier(dialect: str, sales_schema: Schema) -> None:
     assert all(ref.resolved for ref in lineage.columns)
     assert lineage.stars == []
     assert {s.qualified_name for s in lineage.source_columns()} >= {"sales.orders.region", "sales.orders.amount"}
+
+
+def test_source_column_names() -> None:
+    column = SourceColumn(table="orders", column="region", schema="sales", database="shop")
+    assert column.qualified_name == "shop.sales.orders.region"
+    assert column.table_name == "shop.sales.orders"
+    assert SourceColumn(table="orders", column="region").table_name == "orders"
+
+
+def test_parenthesised_query_is_analysed(sales_schema: Schema) -> None:
+    lineage = analyze("((SELECT id FROM sales.orders WHERE region = 'CA'))", "postgres", sales_schema)
+    assert [t.qualified_name for t in lineage.tables] == ["sales.orders"]
+    assert [(ref.sql, sources(ref)) for ref in lineage.filters()] == [("region", ["sales.orders.region"])]
+
+
+def test_table_functions_are_not_tables(sales_schema: Schema) -> None:
+    lineage = analyze(
+        "SELECT g.x FROM (SELECT x FROM generate_series(1, 3) AS s(x)) g WHERE g.x = 'a'", "postgres", sales_schema
+    )
+    assert lineage.tables == []
+    assert lineage.columns
+    assert all(ref.unresolved == "untraceable" and ref.sources == () for ref in lineage.columns)
+
+
+@pytest.mark.parametrize(
+    ("condition", "operator", "values", "functions"),
+    [
+        ("region = ('CA')", "=", ("CA",), ()),
+        ("region = CAST('CA' AS TEXT)", "=", ("CA",), ()),
+        ("(region) = 'CA'", "=", ("CA",), ()),
+        ("my_func(region) = 'CA'", "=", ("CA",), ("MY_FUNC",)),
+        ("TRIM('x' FROM region) = 'CA'", "=", ("CA",), ("TRIM_CHARACTERS",)),
+        ("TRIM(LEADING FROM region) = 'CA'", "=", ("CA",), ("LTRIM",)),
+        ("region IN ('CA', status)", "IN", ("CA",), ()),
+        ("region BETWEEN 'A' AND status", "BETWEEN", ("A",), ()),
+        ("region = TRUE", "=", (True,), ()),
+        ("region IS NOT NULL", "IS", (None,), ()),
+    ],
+)
+def test_more_predicate_shapes(
+    condition: str, operator: str, values: tuple[object, ...], functions: tuple[str, ...]
+) -> None:
+    lineage = analyze(f"SELECT id FROM sales.orders WHERE {condition}", "postgres")
+    ref = filters(lineage)["region"]
+    assert ref.predicate is not None
+    assert ref.predicate.operator == operator
+    assert ref.predicate.values == values
+    assert ref.predicate.functions == functions
+
+
+@pytest.mark.parametrize("condition", ["'CA' IN (region, status)", "'CA' BETWEEN region AND status"])
+def test_column_on_the_right_of_in_or_between_has_no_predicate(condition: str) -> None:
+    lineage = analyze(f"SELECT id FROM sales.orders WHERE {condition}", "postgres")
+    where = [ref for ref in lineage.columns if ref.usage is Usage.WHERE]
+    assert [ref.sql for ref in where] == ["region", "status"]
+    assert all(ref.predicate is None for ref in where)
+
+
+def test_parenthesised_negation() -> None:
+    [ref] = analyze("SELECT id FROM sales.orders WHERE NOT ((region = 'CA'))", "postgres").filters()
+    assert ref.predicate is not None
+    assert ref.predicate.negated
+    assert ref.predicate.sql == "NOT ((region = 'CA'))"
+
+
+def test_expression_over_one_column_has_one_indirect_source(sales_schema: Schema) -> None:
+    lineage = analyze(
+        "SELECT t.x FROM (SELECT region || region AS x FROM sales.orders) t WHERE t.x = 'CACA'",
+        "postgres",
+        sales_schema,
+    )
+    [ref] = lineage.filters()
+    assert [(s.qualified_name, s.direct) for s in ref.sources] == [("sales.orders.region", False)]
+
+
+def test_unparseable_schema_type_is_tolerated() -> None:
+    schema = Schema.from_dict({"tables": {"t": {"columns": {"a": {"type": '"unterminated'}, "b": "text"}}}})
+    lineage = analyze("SELECT a, b FROM t WHERE a = 'x'", "postgres", schema)
+    assert all(ref.resolved for ref in lineage.columns)
+    assert [s.qualified_name for s in lineage.source_columns()] == ["t.a", "t.b"]
+
+
+def test_group_by_output_alias_is_not_a_column(sales_schema: Schema) -> None:
+    # `r` names the output column; with an unknown table in FROM it must not be reported as an input column.
+    lineage = analyze(
+        "SELECT LOWER(o.region) AS r FROM sales.orders o, unknown_t u GROUP BY r", "postgres", sales_schema
+    )
+    assert [(ref.sql, ref.usage) for ref in lineage.columns] == [("o.region", Usage.PROJECTION)]
+
+
+def test_unknown_qualifier_is_untraceable(sales_schema: Schema) -> None:
+    [ref] = analyze("SELECT x.region FROM sales.orders o", "postgres", sales_schema).columns
+    assert ref.unresolved == "untraceable"
+    assert ref.sources == ()
+
+
+def test_union_of_one_column_has_one_source(sales_schema: Schema) -> None:
+    sql = (
+        "SELECT t.r FROM (SELECT o.region AS r FROM sales.orders o UNION ALL SELECT o.region FROM sales.orders o) t "
+        "WHERE t.r = 'CA'"
+    )
+    [ref] = analyze(sql, "postgres", sales_schema).filters()
+    assert [(s.qualified_name, s.direct) for s in ref.sources] == [("sales.orders.region", True)]
+
+
+def test_self_join_of_a_cte(sales_schema: Schema) -> None:
+    sql = (
+        "WITH c AS (SELECT region FROM sales.orders) "
+        "SELECT t.x FROM (SELECT a.region || b.region AS x FROM c a, c b) t WHERE t.x = 'CATX'"
+    )
+    [ref] = analyze(sql, "postgres", sales_schema).filters()
+    assert [(s.qualified_name, s.direct) for s in ref.sources] == [("sales.orders.region", False)]
+
+
+def test_unqualified_column_in_a_scalar_subquery_without_from(sales_schema: Schema) -> None:
+    lineage = analyze("SELECT (SELECT nope) FROM sales.orders", "postgres", sales_schema)
+    [ref] = lineage.columns
+    assert ref.unresolved == "not_found"
+
+
+def test_unqualified_column_found_in_a_derived_table_next_to_an_unknown_table(sales_schema: Schema) -> None:
+    sql = (
+        "SELECT x FROM unknown_t WHERE EXISTS "
+        "(SELECT 1 FROM (SELECT region FROM sales.orders) s, unknown_v v WHERE region = x)"
+    )
+    lineage = analyze(sql, "postgres", sales_schema)
+    region = [ref for ref in lineage.columns if ref.sql == "region" and ref.usage is Usage.WHERE]
+    assert [sources(ref) for ref in region] == [["sales.orders.region"]]
+    # x could come from unknown_v or from the outer unknown_t, so it is not traced.
+    assert [ref.unresolved for ref in lineage.columns if ref.sql == "x" and ref.usage is Usage.WHERE] == [
+        "untraceable"
+    ]
+
+
+def test_unknown_table_name_as_qualifier(sales_schema: Schema) -> None:
+    lineage = analyze("SELECT unknown_t.a FROM unknown_t, sales.orders", "postgres", sales_schema)
+    [ref] = lineage.columns
+    assert sources(ref) == ["unknown_t.a"]
+    # Only the schema table's name is a spelling target; the unknown table and its qualifier are not.
+    assert [(target.name, target.location) for target in lineage.spelling_targets] == [("orders", "FROM")]

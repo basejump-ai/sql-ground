@@ -150,3 +150,39 @@ def test_dbt_quote_is_unset_unless_given(tmp_path: Path) -> None:
     )
     [table] = load_dbt_schema(path).tables
     assert [c.case_sensitive for c in table.columns] == [None, False, True]
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("sources:\n  - schema: raw\n", "a source has no name"),
+        ("sources:\n  - name: raw\n    tables:\n      - columns: []\n", "a table in source raw has no name"),
+        ("models:\n  - name: m\n    columns:\n      - data_type: int\n", "model m: a column has no name"),
+    ],
+)
+def test_dbt_missing_names(tmp_path: Path, text: str, message: str) -> None:
+    path = tmp_path / "schema.yml"
+    path.write_text(text)
+    with pytest.raises(SchemaError, match=message):
+        load_dbt_schema(path)
+
+
+def test_dbt_accepted_values_are_combined_and_other_tests_ignored(tmp_path: Path) -> None:
+    path = tmp_path / "schema.yml"
+    path.write_text(
+        "models:\n"
+        "  - name: m\n"
+        "    columns:\n"
+        "      - name: status\n"
+        "        tests:\n"
+        "          - not_null\n"
+        "          - accepted_values: {values: [a, b]}\n"
+        "          - accepted_values: {quote: false}\n"
+        "        data_tests:\n"
+        "          - accepted_values: {arguments: {values: [c]}}\n"
+        "      - name: other\n"
+        "        tests:\n"
+        "          - accepted_values: {}\n"
+    )
+    [table] = load_dbt_schema(path).tables
+    assert [(c.name, c.values) for c in table.columns] == [("status", ("a", "b", "c")), ("other", None)]

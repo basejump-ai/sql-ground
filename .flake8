@@ -1,0 +1,6 @@
+[flake8]
+max-line-length = 119
+# Black's formatting: whitespace before ':' in slices (E203), line breaks before binary operators (W503) and
+# one-line `def f(): ...` stubs (E704) are black style, not errors.
+extend-ignore = E203,W503,E704
+exclude = .git,__pycache__,.venv,venv,build,dist,.mypy_cache,.ruff_cache,.pytest_cache,htmlcov

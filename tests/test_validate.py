@@ -354,3 +354,50 @@ def test_suggest_values() -> None:
     assert suggest_values("cancelled", ["Cancelled", "canceled"]) == ("Cancelled", "canceled")
     assert suggest_values("%ship%", ["shipped", "open"]) == ("shipped",)
     assert suggest_values("zzz", ["open"]) == ()
+
+
+def test_suggest_values_for_a_literal_without_text() -> None:
+    assert suggest_values("%", ["open", "shipped"]) == ()
+    assert suggest_values(" _ ", ["open"]) == ()
+
+
+def test_like_escapes() -> None:
+    schema = Schema.from_dict({"tables": {"t": {"columns": {"c": {"type": "text", "values": ["50%", "500", "5_0"]}}}}})
+    assert validate("SELECT c FROM t WHERE c LIKE '50\\%'", "postgres", schema).ok
+    assert validate("SELECT c FROM t WHERE c LIKE '5\\_0'", "postgres", schema).ok
+    # Escaped, % and _ match only themselves.
+    result = validate("SELECT c FROM t WHERE c LIKE '\\%5'", "postgres", schema)
+    assert result.codes() == [IssueCode.UNKNOWN_VALUE]
+
+
+def test_unparseable_column_type_falls_back_to_its_name() -> None:
+    schema = Schema.from_dict(
+        {
+            "tables": {
+                "t": {
+                    "columns": {
+                        "label": {"type": '"odd varchar', "values": ["a", "b"]},
+                        "code": {"type": '"odd number', "values": ["1", "2"]},
+                    }
+                }
+            }
+        }
+    )
+    # A type that does not parse is still treated as text when its name says so...
+    assert validate("SELECT label FROM t WHERE label = 'z'", "postgres", schema).codes() == [IssueCode.UNKNOWN_VALUE]
+    # ...and otherwise is not grounded.
+    assert validate("SELECT code FROM t WHERE code = 'z'", "postgres", schema).ok
+
+
+def test_repeated_issue_is_reported_once(sales_schema: Schema) -> None:
+    result = validate("SELECT 1 FROM sales.nope a JOIN sales.nope b ON TRUE", "postgres", sales_schema)
+    assert result.codes() == [IssueCode.UNKNOWN_TABLE]
+
+
+def test_without_auto_quote_nothing_is_rewritten_or_skipped(sales_schema: Schema) -> None:
+    too_long = validate("SELECT id FROM sales.orders", "postgres", sales_schema, max_query_length=5, auto_quote=False)
+    assert too_long.codes() == [IssueCode.QUERY_TOO_LONG]
+    assert too_long.corrected_sql is None and too_long.correction_skipped is None
+    broken = validate("SELEC id FRM t", "postgres", sales_schema, auto_quote=False, reject_star=True)
+    assert broken.codes() == [IssueCode.UNANALYSABLE]
+    assert broken.corrected_sql is None and broken.correction_skipped is None
