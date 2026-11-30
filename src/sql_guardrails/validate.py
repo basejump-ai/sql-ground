@@ -2,6 +2,9 @@
 
 Checks, in order:
 
+* optionally, the query is no longer than a maximum number of characters (``query_too_long``), see
+  :func:`query_length_issues`; this runs before the query is parsed, and a query over the limit gets no other
+  check;
 * the query can be analysed at all (``unanalysable`` otherwise; never a silent pass);
 * every table exists (``unknown_table``, ``ambiguous_table``);
 * every column exists in the table it reads from (``unknown_column``) and is not ambiguous
@@ -65,6 +68,7 @@ __all__ = [
     "ValueLookup",
     "ValueSearch",
     "fuzzy_pattern",
+    "query_length_issues",
     "star_issues",
     "suggest_values",
     "validate",
@@ -104,6 +108,7 @@ def validate(
     max_listed_values: int = 50,
     reject_star: bool = False,
     auto_quote: bool = True,
+    max_query_length: int | None = None,
 ) -> CheckResult:
     """Validate ``sql`` against ``schema``.
 
@@ -122,6 +127,9 @@ def validate(
         auto_quote: Quote names that must be spelled exactly, in ``corrected_sql``, instead of reporting them
             (see :mod:`sql_guardrails.quoting`). False keeps the query as written and reports
             ``identifier_case`` issues for names the schema marks ``case_sensitive``.
+        max_query_length: The most characters ``sql`` may have. A longer query is not parsed: the result holds
+            one ``query_too_long`` error and nothing else (see :func:`query_length_issues`). None, the default,
+            means no limit.
 
     Returns:
         A result holding every issue found, the lineage when the query could be analysed and, with
@@ -130,6 +138,11 @@ def validate(
     get_dialect(dialect)
     _check_callbacks(value_lookup, value_search)
     result = CheckResult(sql=sql, dialect=dialect)
+    result.extend(query_length_issues(sql, max_query_length))
+    if not result.ok:
+        if auto_quote:
+            result.correction_skipped = TOO_LONG_SKIPPED
+        return result
     try:
         lineage = analyze(sql, dialect, schema)
     except AnalysisError as e:
@@ -163,6 +176,39 @@ def validate(
     if auto_quote:
         _auto_quote(result, lineage, schema)
     return result
+
+
+TOO_LONG_SKIPPED = "The query is over the length limit, so it was not rewritten."
+
+
+def check_max_query_length(max_query_length: int | None) -> None:
+    """Raise ValueError unless ``max_query_length`` is None or a whole number of at least 1."""
+    if max_query_length is None:
+        return
+    if isinstance(max_query_length, bool) or not isinstance(max_query_length, int) or max_query_length < 1:
+        raise ValueError(f"max_query_length must be a positive integer or None, not {max_query_length!r}.")
+
+
+def query_length_issues(sql: str, max_query_length: int | None) -> list[Issue]:
+    """A ``query_too_long`` error when ``sql`` has more than ``max_query_length`` characters.
+
+    The length is ``len(sql)``: characters of the string as given, including whitespace and comments. It is not
+    a count of bytes or of tokens. A query of exactly ``max_query_length`` characters passes. None means no
+    limit and gives no issues. The SQL is not parsed.
+    """
+    check_max_query_length(max_query_length)
+    if max_query_length is None or len(sql) <= max_query_length:
+        return []
+    return [
+        Issue(
+            code=IssueCode.QUERY_TOO_LONG,
+            message=(
+                f"The query is {len(sql)} characters long. Queries longer than {max_query_length} characters "
+                "are not allowed: write a shorter query."
+            ),
+            location="statement",
+        )
+    ]
 
 
 def _check_callbacks(value_lookup: ValueLookup | None, value_search: ValueSearch | None) -> None:

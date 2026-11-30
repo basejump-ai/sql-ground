@@ -23,6 +23,8 @@ class Severity(str, Enum):
 class IssueCode(str, Enum):
     """Machine-readable issue codes."""
 
+    # before parsing
+    QUERY_TOO_LONG = "query_too_long"
     # security
     PARSE_ERROR = "parse_error"
     EMPTY_QUERY = "empty_query"
