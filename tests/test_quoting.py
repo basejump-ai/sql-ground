@@ -412,3 +412,25 @@ def test_using_column_is_never_left_unquoted_when_only_one_side_has_it() -> None
     result = check("SELECT CustomerID FROM Customers JOIN orders USING (CustomerID)", "postgres", schema)
     assert result.corrected_sql is None
     assert result.correction_skipped is not None and "USING" in result.correction_skipped
+
+
+def test_using_column_already_quoted_correctly_does_not_stop_the_rewrite() -> None:
+    result = check('SELECT region FROM customers JOIN Orders USING ("CustomerID")', "postgres", SCHEMA)
+    assert result.ok
+    assert result.corrected_sql == 'SELECT region FROM customers JOIN "Orders" USING ("CustomerID")'
+    assert [fix.identifier for fix in result.fixes] == ["app.Orders"]
+
+
+def test_quote_identifiers_skips_unknown_tables_when_checking_untracked_names() -> None:
+    # quote_identifiers does not itself refuse unknown tables (validate does); the known table still decides.
+    lineage = analyze("SELECT region FROM unknown_t JOIN Orders USING (CustomerID)", "postgres", SCHEMA)
+    result = quote_identifiers(lineage, SCHEMA)
+    assert result.sql is None
+    assert result.skipped is not None and "quote `CustomerID`" in result.skipped
+
+
+def test_column_read_through_an_unknown_tables_star_is_not_a_spelling_target() -> None:
+    lineage = analyze("SELECT s.Status FROM (SELECT * FROM unknown_t) s", "postgres", SCHEMA)
+    [ref] = lineage.columns
+    assert ref.resolved and [source.table for source in ref.sources] == ["unknown_t"]
+    assert lineage.spelling_targets == []

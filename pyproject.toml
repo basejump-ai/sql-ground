@@ -36,6 +36,11 @@ dev = [
     "ruff>=0.5",
     "black>=24",
     "types-PyYAML",
+    "pytest-cov>=5",
+    "pre-commit>=3.5",
+    "flake8>=7",
+    "isort>=5.13",
+    "codespell>=2.3",
 ]
 
 [project.urls]
@@ -73,4 +78,28 @@ disallow_incomplete_defs = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q --strict-markers"
+
+[tool.coverage.run]
+branch = true
+source = ["sql_guardrails"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "^\\s*\\.\\.\\.$",
+]
+
+[tool.isort]
+profile = "black"
+line_length = 119
+known_first_party = ["sql_guardrails"]
+src_paths = ["src", "tests"]
+
+[tool.codespell]
+skip = "*.lock,./.venv,./dist,./build,./htmlcov"
+# Deliberate misspellings in examples and tests (an LLM's typo'd column and key names), and "unparseable",
+# a standard variant spelling.
+ignore-words-list = "amont,regon,colums,unparseable"

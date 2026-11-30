@@ -255,3 +255,12 @@ def test_fuzzy_pattern_finds_what_the_literal_matches(literal: str) -> None:
     db.executemany("INSERT INTO t VALUES (?)", [("Acme Corp",), ("Globex",)])
     rows = db.execute("SELECT v FROM t WHERE LOWER(v) LIKE ?", (fuzzy_pattern(literal),)).fetchall()
     assert rows == [("Acme Corp",)]
+
+
+def test_many_search_results_are_sampled() -> None:
+    [message] = run(
+        "SELECT id FROM crm.leads WHERE company = 'Acme'",
+        value_search=lambda column, predicate: COMPANIES,
+        max_listed_values=2,
+    )
+    assert message.endswith("Here are 2 of the 4 values found; match their format: 'Acme Corp', 'ACME Inc.'.")

@@ -4,6 +4,7 @@
 * :mod:`sql_guardrails.validate`: check tables, columns, identifier case and filter values against a schema.
 * :mod:`sql_guardrails.lineage`: trace each column reference, including each predicate, to its source column.
 * :mod:`sql_guardrails.quoting`: quote table and column names that the database only finds spelled exactly.
+* :mod:`sql_guardrails.compare`: say whether two queries are identical, reordered, similar or unrelated.
 
 :func:`check` and :class:`Guardrails` run security and then validation in one call.
 
@@ -12,6 +13,7 @@ here under names that do not hide the modules: :func:`validate_sql` is ``sql_gua
 :func:`analyze_lineage` is ``sql_guardrails.lineage.analyze``.
 """
 
+from sql_guardrails.compare import QuerySimilarity, compare_queries
 from sql_guardrails.errors import (
     AnalysisError,
     CheckFailedError,
@@ -42,6 +44,7 @@ __all__ = [
     "IssueCode",
     "Predicate",
     "QueryLineage",
+    "QuerySimilarity",
     "ReadOnlySQLError",
     "SQLGuardrailsError",
     "Schema",
@@ -56,6 +59,7 @@ __all__ = [
     "analyze_lineage",
     "check",
     "check_security",
+    "compare_queries",
     "ensure_read_only",
     "fuzzy_pattern",
     "load_dbt_schema",
