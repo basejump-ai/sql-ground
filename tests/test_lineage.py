@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from sql_guardrails import AnalysisError, Schema
+from sql_guardrails import AnalysisError, IssueCode, Schema, check
 from sql_guardrails.lineage import ColumnReference, QueryLineage, Usage, analyze
 from tests.conftest import DIALECTS
 
@@ -266,3 +266,23 @@ def test_table_name_as_qualifier(dialect: str, sales_schema: Schema) -> None:
     assert all(ref.resolved for ref in lineage.columns)
     assert lineage.stars == []
     assert {s.qualified_name for s in lineage.source_columns()} >= {"sales.orders.region", "sales.orders.amount"}
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT a.x FROM t AS a JOIN u AS a ON true",
+        "SELECT orders.id FROM sales.orders JOIN other.orders ON TRUE",
+        "SELECT x FROM t a, LATERAL (SELECT a.x) a",
+    ],
+)
+def test_two_sources_with_one_name_are_an_analysis_error(sql: str, sales_schema: Schema) -> None:
+    for known in (None, sales_schema):
+        with pytest.raises(AnalysisError, match="Alias already used"):
+            analyze(sql, "postgres", known)
+    result = check(sql, "postgres", sales_schema)
+    assert not result.ok
+    assert IssueCode.UNANALYSABLE in result.codes()
+    assert result.corrected_sql is None
+    # Without a schema there is nothing to validate against, so the query passes the security check alone
+    assert check(sql, "postgres").lineage is None

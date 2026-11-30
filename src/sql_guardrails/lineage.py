@@ -956,6 +956,14 @@ def analyze(sql: str, dialect: str, schema: Schema | None = None) -> QueryLineag
     """
     get_dialect(dialect)
     statement = _parse_query(sql, dialect)
+    try:
+        return _analyze(sql, dialect, schema, statement)
+    except sqlglot_errors.OptimizeError as e:
+        # sqlglot reads a scope's sources lazily and refuses, for example, two sources with one alias
+        raise AnalysisError(f"The query could not be analysed: {str(e)[:500]}") from e
+
+
+def _analyze(sql: str, dialect: str, schema: Schema | None, statement: exp.Expr) -> QueryLineage:
     tree = statement.copy()
     _fold_identifiers(tree)
     tables = _collect_tables(tree, schema, dialect)
