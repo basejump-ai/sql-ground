@@ -1,5 +1,7 @@
 # sql-guardrails
 
+[![coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fbasejump-ai%2Fsql-guardrails%2Fbadges%2Fcoverage.json)](https://github.com/basejump-ai/sql-guardrails/actions/workflows/coverage-badge.yml)
+
 Check the SQL an LLM writes before you run it.
 
 If you are building a text-to-SQL agent, the model's SQL fails in predictable ways. It filters on values that
@@ -860,7 +862,8 @@ python3 -m venv .venv
 `pytest --cov` prints the lines and branches the tests do not reach; add `--cov-report=html` for a browsable
 report in `htmlcov/`. CI (`.github/workflows/ci.yml`) runs the same pre-commit hooks and mypy, and the tests with
 coverage on Python 3.10 to 3.13, on every pull request and before a release is published. It fails if coverage
-drops below the threshold set there.
+drops below the threshold set there. The coverage badge is updated on each push to `main` by
+`.github/workflows/coverage-badge.yml`, which runs the tests once and stores the result on the `badges` branch.
 
 The tests run offline and include `tests/test_readme.py`, which runs every Python example in this README and
 compares the output with what is shown here. `tests/test_limits.py` pins the limits above, so a change that
