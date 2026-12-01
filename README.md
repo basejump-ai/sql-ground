@@ -2,7 +2,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/basejump-ai/sql-ground/coverage-badge.yml?branch=main&label=CI)](https://github.com/basejump-ai/sql-ground/actions/workflows/coverage-badge.yml)
 [![coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fbasejump-ai%2Fsql-ground%2Fbadges%2Fcoverage.json)](https://github.com/basejump-ai/sql-ground/actions/workflows/coverage-badge.yml)
-[![Python versions](https://img.shields.io/pypi/pyversions/sql-ground)](https://pypi.org/project/sql-ground/)
+[![Python versions](https://img.shields.io/pypi/pyversions/sql-ground?label=python)](https://pypi.org/project/sql-ground/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/basejump-ai/sql-ground/blob/main/LICENSE)
 
 Check the SQL an LLM writes before you run it.
