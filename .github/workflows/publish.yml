@@ -48,7 +48,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/project/sql-guardrails/
+      url: https://pypi.org/project/sql-ground/
     permissions:
       id-token: write # Trusted Publishing: PyPI exchanges this OIDC token; no API token is stored
     steps:

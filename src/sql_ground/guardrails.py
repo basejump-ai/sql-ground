@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 
-from sql_guardrails._dialects import get_dialect
-from sql_guardrails.errors import AnalysisError
-from sql_guardrails.issues import CheckResult
-from sql_guardrails.lineage import analyze
-from sql_guardrails.schema import Schema
-from sql_guardrails.security import Policy, ReadOnlyPolicy, check_security
-from sql_guardrails.validate import (
+from sql_ground._dialects import get_dialect
+from sql_ground.errors import AnalysisError
+from sql_ground.issues import CheckResult
+from sql_ground.lineage import analyze
+from sql_ground.schema import Schema
+from sql_ground.security import Policy, ReadOnlyPolicy, check_security
+from sql_ground.validate import (
     TOO_LONG_SKIPPED,
     ValueLookup,
     ValueSearch,

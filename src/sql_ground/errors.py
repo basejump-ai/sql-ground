@@ -1,4 +1,4 @@
-"""Exceptions raised by sql_guardrails.
+"""Exceptions raised by sql_ground.
 
 Every exception derives from :class:`SQLGuardrailsError`, so callers can catch the whole family at once.
 """
@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from sql_guardrails.issues import CheckResult
+    from sql_ground.issues import CheckResult
 
 
 class SQLGuardrailsError(Exception):

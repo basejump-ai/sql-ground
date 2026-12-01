@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import pytest
 
-from sql_guardrails import AnalysisError, IssueCode, Schema, Severity, check
-from sql_guardrails.lineage import Usage, analyze
-from sql_guardrails.security import check_security
-from sql_guardrails.validate import validate
+from sql_ground import AnalysisError, IssueCode, Schema, Severity, check
+from sql_ground.lineage import Usage, analyze
+from sql_ground.security import check_security
+from sql_ground.validate import validate
 
 # Security
 

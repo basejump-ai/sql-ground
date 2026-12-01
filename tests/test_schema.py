@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from sql_guardrails import Column, Schema, SchemaError, Table, load_dbt_schema, load_schema
+from sql_ground import Column, Schema, SchemaError, Table, load_dbt_schema, load_schema
 from tests.conftest import DATA
 
 

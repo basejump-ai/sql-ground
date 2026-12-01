@@ -6,10 +6,10 @@ from collections.abc import Iterable
 
 import pytest
 
-from sql_guardrails import CheckFailedError, CheckResult, Guardrails, IssueCode, Schema, Severity, check
-from sql_guardrails.issues import Issue
-from sql_guardrails.lineage import SourceColumn
-from sql_guardrails.security import ReadOnlyPolicy
+from sql_ground import CheckFailedError, CheckResult, Guardrails, IssueCode, Schema, Severity, check
+from sql_ground.issues import Issue
+from sql_ground.lineage import SourceColumn
+from sql_ground.security import ReadOnlyPolicy
 from tests.conftest import DIALECTS
 
 
@@ -75,17 +75,17 @@ def test_check_values_can_be_disabled(sales_schema: Schema) -> None:
 
 
 def test_top_level_functions_do_not_hide_the_modules() -> None:
-    import sql_guardrails
-    import sql_guardrails.lineage
-    import sql_guardrails.validate
-    from sql_guardrails import analyze_lineage, validate_sql
+    import sql_ground
+    import sql_ground.lineage
+    import sql_ground.validate
+    from sql_ground import analyze_lineage, validate_sql
 
-    assert validate_sql is sql_guardrails.validate.validate
-    assert analyze_lineage is sql_guardrails.lineage.analyze
-    assert callable(sql_guardrails.validate.validate) and callable(sql_guardrails.lineage.analyze)
-    from sql_guardrails import validate
+    assert validate_sql is sql_ground.validate.validate
+    assert analyze_lineage is sql_ground.lineage.analyze
+    assert callable(sql_ground.validate.validate) and callable(sql_ground.lineage.analyze)
+    from sql_ground import validate
 
-    assert validate is sql_guardrails.validate  # the module
+    assert validate is sql_ground.validate  # the module
 
 
 def test_without_auto_quote_nothing_is_rewritten_or_skipped(sales_schema: Schema) -> None:

@@ -1,13 +1,16 @@
-# sql-guardrails
+# sql-ground
 
-[![coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fbasejump-ai%2Fsql-guardrails%2Fbadges%2Fcoverage.json)](https://github.com/basejump-ai/sql-guardrails/actions/workflows/coverage-badge.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/basejump-ai/sql-ground/coverage-badge.yml?branch=main&label=CI)](https://github.com/basejump-ai/sql-ground/actions/workflows/coverage-badge.yml)
+[![coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fbasejump-ai%2Fsql-ground%2Fbadges%2Fcoverage.json)](https://github.com/basejump-ai/sql-ground/actions/workflows/coverage-badge.yml)
+[![Python versions](https://img.shields.io/pypi/pyversions/sql-ground)](https://pypi.org/project/sql-ground/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/basejump-ai/sql-ground/blob/main/LICENSE)
 
 Check the SQL an LLM writes before you run it.
 
 If you are building a text-to-SQL agent, the model's SQL fails in predictable ways. It filters on values that
 are not in the data (`region = 'California'` when the column holds `CA`), so the query runs, returns nothing,
 and the agent reports "no results". It writes a `DELETE` inside a CTE, or two statements where you expected one.
-It invents columns, mixes up tables and drops the quotes a case-sensitive identifier needs. `sql-guardrails`
+It invents columns, mixes up tables and drops the quotes a case-sensitive identifier needs. `sql-ground`
 catches these statically, from the SQL text and a description of your schema, and returns feedback worded so you
 can hand it straight back to the model for another attempt.
 
@@ -39,10 +42,13 @@ It never connects to a database and has no LLM client. Runtime dependencies are
 ## Install
 
 ```bash
-pip install sql-guardrails
+pip install sql-ground
 ```
 
 Or from a checkout: `pip install .`
+
+This package was first published as `sql-guardrails` (0.1.0, imported as `sql_guardrails`). The code is the same; only
+the names changed.
 
 Python 3.10 or newer. Tested with sqlglot 30.35.0 (the dependency is pinned to `>=30.35,<31`, because sqlglot's
 optimizer internals change between major versions).
@@ -50,7 +56,7 @@ optimizer internals change between major versions).
 ## Quick start
 
 ```python
-from sql_guardrails import Schema, check
+from sql_ground import Schema, check
 
 schema = Schema.from_dict(
     {
@@ -92,7 +98,7 @@ from auto-quoting, `corrected_sql`, `fixes` and `correction_skipped`.
 In an agent loop:
 
 ```python
-from sql_guardrails import Guardrails, Schema
+from sql_ground import Guardrails, Schema
 
 guard = Guardrails("postgres", Schema.from_dict({"tables": {"t": {"columns": {"x": "text", "Total": "numeric"}}}}))
 
@@ -134,18 +140,18 @@ The SQL query has 1 problem. Fix every one and write the whole query again.
 | `policies` | `[ReadOnlyPolicy()]` | Replace the security policies. |
 
 The package exports `check`, `Guardrails`, `validate_sql` (the same function as
-`sql_guardrails.validate.validate`), `analyze_lineage` (`sql_guardrails.lineage.analyze`), `check_security` and
-`ensure_read_only`. `sql_guardrails.validate` and `sql_guardrails.lineage` are modules, so
-`from sql_guardrails import validate` gives the module; import the function as
-`from sql_guardrails.validate import validate`, or use `validate_sql`.
+`sql_ground.validate.validate`), `analyze_lineage` (`sql_ground.lineage.analyze`), `check_security` and
+`ensure_read_only`. `sql_ground.validate` and `sql_ground.lineage` are modules, so
+`from sql_ground import validate` gives the module; import the function as
+`from sql_ground.validate import validate`, or use `validate_sql`.
 
-## `sql_guardrails.security`
+## `sql_ground.security`
 
 Needs only the SQL and a dialect, no schema.
 
 ```python
-from sql_guardrails import ReadOnlySQLError
-from sql_guardrails.security import ensure_read_only
+from sql_ground import ReadOnlySQLError
+from sql_ground.security import ensure_read_only
 
 queries = [
     "SELECT id FROM sales.orders WHERE amount > 10",
@@ -206,10 +212,10 @@ contents, and so is `--` followed by anything other than a space or control char
 as two minus signs and runs the rest of the line. A comment that merely starts with `!`, such as `-- ! note` or
 `/* ! note */`, is an ordinary comment and is allowed, as is the `/*!` syntax in every other dialect.
 
-## `sql_guardrails.lineage`
+## `sql_ground.lineage`
 
 ```python
-from sql_guardrails.lineage import analyze
+from sql_ground.lineage import analyze
 
 sql = """
 WITH s AS (SELECT region AS r, amount FROM sales.orders)
@@ -251,11 +257,11 @@ that `qualify` leaves alone (to the only source in scope, or by schema lookup, w
 the `direct` flag, and predicate and literal extraction. Without a schema, a `*` over a single table is still
 traced by name; a `*` over a join is not.
 
-## `sql_guardrails.validate`
+## `sql_ground.validate`
 
 ```python
-from sql_guardrails import Schema
-from sql_guardrails.validate import validate
+from sql_ground import Schema
+from sql_ground.validate import validate
 
 schema = Schema.from_dict(
     {
@@ -364,9 +370,9 @@ warning and the column is skipped.
 ```python
 import sqlite3
 
-from sql_guardrails import Schema
-from sql_guardrails.lineage import SourceColumn
-from sql_guardrails.validate import validate
+from sql_ground import Schema
+from sql_ground.lineage import SourceColumn
+from sql_ground.validate import validate
 
 # Stand-in for your own database.
 db = sqlite3.connect(":memory:")
@@ -426,7 +432,7 @@ psycopg), identifier quoting and `LIMIT` syntax (`TOP` in T-SQL) to your driver 
 import functools
 import sqlite3
 
-from sql_guardrails import Guardrails, Predicate, Schema, SourceColumn, fuzzy_pattern
+from sql_ground import Guardrails, Predicate, Schema, SourceColumn, fuzzy_pattern
 
 schema = Schema.from_dict({"tables": {"leads": {"columns": {"id": "integer", "company": "text"}}}})
 
@@ -480,7 +486,7 @@ query again, and deciding whether a new query has the same shape as one a person
 its filter values.
 
 ```python
-from sql_guardrails import compare_queries
+from sql_ground import compare_queries
 
 previous = "SELECT o.region, SUM(o.amount) AS total FROM sales.orders o WHERE o.status = 'open' GROUP BY o.region"
 candidates = [
@@ -560,7 +566,7 @@ issues; they are listed in `result.fixes` (each with `identifier`, `written`, `r
 `start`/`end` offsets into `result.sql`, which keeps the query as given).
 
 ```python
-from sql_guardrails import Schema, check
+from sql_ground import Schema, check
 
 schema = Schema.from_dict(
     {
@@ -627,7 +633,7 @@ rewrite. Without a schema, `corrected_sql` is the query as given.
 
 The security policies always run on the query as written, and `check()` and `Guardrails` also run them on
 `corrected_sql`; if it failed them, it would be dropped like a refused rewrite. On a lineage you already have,
-`sql_guardrails.quoting.quote_identifiers(lineage, schema)` returns the same rewrite.
+`sql_ground.quoting.quote_identifiers(lineage, schema)` returns the same rewrite.
 
 **Auto-quoting is on by default.** With a schema, a name that must be spelled exactly and is written otherwise
 is fixed in `corrected_sql` instead of being reported as an `identifier_case` error, so such a query now passes;
@@ -643,7 +649,7 @@ to name the columns, with the table's columns listed when the star reads one sch
 without a schema, from `check()`, `Guardrails` and `validate_sql()`.
 
 ```python
-from sql_guardrails import Schema, check
+from sql_ground import Schema, check
 
 schema = Schema.from_dict({"tables": {"orders": {"columns": {"id": "integer", "region": "text", "amount": "numeric"}}}})
 
@@ -669,7 +675,7 @@ Off by default: with `max_query_length=None` no query is rejected for its length
 write a shorter one. It works with and without a schema, from `check()`, `Guardrails` and `validate_sql()`.
 
 ```python
-from sql_guardrails import check
+from sql_ground import check
 
 result = check("SELECT id FROM orders WHERE region = 'CA'", "postgres", max_query_length=20)
 print(result.feedback())
@@ -721,7 +727,7 @@ tables:                                # tables with no schema
 ```
 
 ```python
-from sql_guardrails import Guardrails, load_schema
+from sql_ground import Guardrails, load_schema
 
 schema = load_schema("schema.yml")
 print(Guardrails("postgres", schema).check("SELECT state FROM customers WHERE state = 'Texas'").corrected_sql)
@@ -770,7 +776,7 @@ models:
 ```
 
 ```python
-from sql_guardrails import check, load_dbt_schema
+from sql_ground import check, load_dbt_schema
 
 schema = load_dbt_schema(["models/schema.yml"], schema="analytics")
 print([table.qualified_name for table in schema.tables])
@@ -863,7 +869,8 @@ python3 -m venv .venv
 report in `htmlcov/`. CI (`.github/workflows/ci.yml`) runs the same pre-commit hooks and mypy, and the tests with
 coverage on Python 3.10 to 3.13, on every pull request and before a release is published. It fails if coverage
 drops below the threshold set there. The coverage badge is updated on each push to `main` by
-`.github/workflows/coverage-badge.yml`, which runs the tests once and stores the result on the `badges` branch.
+`.github/workflows/coverage-badge.yml`, which runs the tests once and stores the result on the `badges` branch. The CI
+badge shows whether that run on `main` passed.
 
 The tests run offline and include `tests/test_readme.py`, which runs every Python example in this README and
 compares the output with what is shown here. `tests/test_limits.py` pins the limits above, so a change that

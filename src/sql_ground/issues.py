@@ -7,10 +7,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING
 
-from sql_guardrails.errors import CheckFailedError
+from sql_ground.errors import CheckFailedError
 
 if TYPE_CHECKING:
-    from sql_guardrails.lineage import QueryLineage
+    from sql_ground.lineage import QueryLineage
 
 
 class Severity(str, Enum):
@@ -155,6 +155,6 @@ class CheckResult:
         return "\n".join(lines)
 
     def raise_for_issues(self) -> None:
-        """Raise :class:`~sql_guardrails.errors.CheckFailedError` if any issue is an error."""
+        """Raise :class:`~sql_ground.errors.CheckFailedError` if any issue is an error."""
         if not self.ok:
             raise CheckFailedError(self)

@@ -33,9 +33,9 @@ from sqlglot import exp
 from sqlglot.diff import Keep, Move, Update, diff
 from sqlglot.optimizer.scope import Scope, ScopeType, find_all_in_scope, traverse_scope
 
-from sql_guardrails._dialects import get_dialect, resolved_spelling
-from sql_guardrails.errors import AnalysisError
-from sql_guardrails.lineage import _parse_query
+from sql_ground._dialects import get_dialect, resolved_spelling
+from sql_ground.errors import AnalysisError
+from sql_ground.lineage import _parse_query
 
 __all__ = ["QuerySimilarity", "compare_queries"]
 

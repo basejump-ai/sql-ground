@@ -3,7 +3,7 @@ requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
-name = "sql-guardrails"
+name = "sql-ground"
 version = "0.1.0"
 description = "Check LLM-written SQL before it runs: value grounding, read-only enforcement and predicate-level lineage."
 readme = "README.md"
@@ -44,11 +44,11 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/basejump-ai/sql-guardrails"
-Issues = "https://github.com/basejump-ai/sql-guardrails/issues"
+Homepage = "https://github.com/basejump-ai/sql-ground"
+Issues = "https://github.com/basejump-ai/sql-ground/issues"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/sql_guardrails"]
+packages = ["src/sql_ground"]
 
 [tool.black]
 line-length = 119
@@ -63,7 +63,7 @@ src = ["src", "tests"]
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["sql_guardrails"]
+known-first-party = ["sql_ground"]
 
 [tool.mypy]
 python_version = "3.10"
@@ -82,7 +82,7 @@ addopts = "-q --strict-markers"
 
 [tool.coverage.run]
 branch = true
-source = ["sql_guardrails"]
+source = ["sql_ground"]
 
 [tool.coverage.report]
 show_missing = true
@@ -95,7 +95,7 @@ exclude_also = [
 [tool.isort]
 profile = "black"
 line_length = 119
-known_first_party = ["sql_guardrails"]
+known_first_party = ["sql_ground"]
 src_paths = ["src", "tests"]
 
 [tool.codespell]

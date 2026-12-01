@@ -17,11 +17,11 @@ from __future__ import annotations
 import itertools
 from dataclasses import dataclass, field
 
-from sql_guardrails._dialects import exact_spelling, get_dialect, quote, resolved_spelling
-from sql_guardrails.errors import AnalysisError
-from sql_guardrails.issues import Fix, IssueCode
-from sql_guardrails.lineage import QueryLineage, SpellingTarget, analyze
-from sql_guardrails.schema import Schema
+from sql_ground._dialects import exact_spelling, get_dialect, quote, resolved_spelling
+from sql_ground.errors import AnalysisError
+from sql_ground.issues import Fix, IssueCode
+from sql_ground.lineage import QueryLineage, SpellingTarget, analyze
+from sql_ground.schema import Schema
 
 __all__ = ["BLOCKING_CODES", "QuotingResult", "exact_spelling", "quote_identifiers"]
 
@@ -166,10 +166,10 @@ def _signature(lineage: QueryLineage) -> list[object]:
 
 
 def quote_identifiers(lineage: QueryLineage, schema: Schema) -> QuotingResult:
-    """Rewrite the query of ``lineage`` (made by :func:`~sql_guardrails.lineage.analyze` with ``schema``) so every
+    """Rewrite the query of ``lineage`` (made by :func:`~sql_ground.lineage.analyze` with ``schema``) so every
     table and column name that must be spelled exactly is quoted with the schema's spelling.
 
-    This does not check for unknown tables or columns; :func:`sql_guardrails.validate.validate` refuses the
+    This does not check for unknown tables or columns; :func:`sql_ground.validate.validate` refuses the
     rewrite when there are any (see :data:`BLOCKING_CODES`).
     """
     fixes, reason = _plan(lineage)

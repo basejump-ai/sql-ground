@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from sqlglot.dialects.dialect import Dialect, NormalizationStrategy
 
-from sql_guardrails.errors import UnsupportedDialectError
+from sql_ground.errors import UnsupportedDialectError
 
 # Dialects whose default collation compares strings case-insensitively, so 'ca' = 'CA' is true.
 CASE_INSENSITIVE_COLLATION_DIALECTS = frozenset({"mysql", "tsql"})

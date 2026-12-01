@@ -59,7 +59,7 @@ jobs:
       - name: pytest with coverage
         run: >-
           pytest
-          --cov=sql_guardrails
+          --cov=sql_ground
           --cov-branch
           --cov-report=term-missing
           --cov-report=xml

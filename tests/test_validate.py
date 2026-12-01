@@ -6,9 +6,9 @@ from collections.abc import Iterable
 
 import pytest
 
-from sql_guardrails import IssueCode, Schema, Severity
-from sql_guardrails.lineage import SourceColumn
-from sql_guardrails.validate import suggest_values, validate
+from sql_ground import IssueCode, Schema, Severity
+from sql_ground.lineage import SourceColumn
+from sql_ground.validate import suggest_values, validate
 from tests.conftest import DIALECTS
 
 
