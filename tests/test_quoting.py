@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import pytest
 
-from sql_guardrails import Guardrails, IssueCode, Schema, check, validate_sql
-from sql_guardrails.issues import Issue
-from sql_guardrails.lineage import QueryLineage, analyze
-from sql_guardrails.quoting import exact_spelling, quote_identifiers
-from sql_guardrails.security import ReadOnlyPolicy, check_security
+from sql_ground import Guardrails, IssueCode, Schema, check, validate_sql
+from sql_ground.issues import Issue
+from sql_ground.lineage import QueryLineage, analyze
+from sql_ground.quoting import exact_spelling, quote_identifiers
+from sql_ground.security import ReadOnlyPolicy, check_security
 from tests.conftest import DIALECTS
 
 SCHEMA = Schema.from_dict(

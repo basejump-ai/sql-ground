@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from sql_guardrails import Schema
+from sql_ground import Schema
 
 # Every dialect the test suite covers.
 DIALECTS = ["athena", "bigquery", "duckdb", "mysql", "postgres", "redshift", "snowflake", "tsql"]

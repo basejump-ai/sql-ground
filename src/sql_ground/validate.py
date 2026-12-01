@@ -1,4 +1,4 @@
-"""Check a query against a schema and collect every problem as an :class:`~sql_guardrails.issues.Issue`.
+"""Check a query against a schema and collect every problem as an :class:`~sql_ground.issues.Issue`.
 
 Checks, in order:
 
@@ -11,7 +11,7 @@ Checks, in order:
   (``ambiguous_column``);
 * identifiers the schema marks case-sensitive are spelled so the database resolves them (``identifier_case``);
   with auto-quoting on (the default) such names are quoted in ``CheckResult.corrected_sql`` instead of being
-  reported, see :mod:`sql_guardrails.quoting`;
+  reported, see :mod:`sql_ground.quoting`;
 * optionally, no ``*`` in a select list (``select_star``), see :func:`star_issues`;
 * value grounding: string literals compared with a column are among that column's known values
   (``unknown_value``), with close-match suggestions.
@@ -49,10 +49,10 @@ from typing import Any
 from sqlglot import errors as sqlglot_errors
 from sqlglot import exp
 
-from sql_guardrails._dialects import CASE_INSENSITIVE_COLLATION_DIALECTS, get_dialect, quote, resolved_spelling
-from sql_guardrails.errors import AnalysisError
-from sql_guardrails.issues import CheckResult, Issue, IssueCode, Severity
-from sql_guardrails.lineage import (
+from sql_ground._dialects import CASE_INSENSITIVE_COLLATION_DIALECTS, get_dialect, quote, resolved_spelling
+from sql_ground.errors import AnalysisError
+from sql_ground.issues import CheckResult, Issue, IssueCode, Severity
+from sql_ground.lineage import (
     ColumnReference,
     Predicate,
     QueryLineage,
@@ -61,8 +61,8 @@ from sql_guardrails.lineage import (
     _parse_query,
     analyze,
 )
-from sql_guardrails.quoting import BLOCKING_CODES, quote_identifiers
-from sql_guardrails.schema import Column, Schema
+from sql_ground.quoting import BLOCKING_CODES, quote_identifiers
+from sql_ground.schema import Column, Schema
 
 __all__ = [
     "ValueLookup",
@@ -125,7 +125,7 @@ def validate(
         max_listed_values: The most known values to quote back in one message.
         reject_star: Report every ``*`` in a select list as a ``select_star`` error (see :func:`star_issues`).
         auto_quote: Quote names that must be spelled exactly, in ``corrected_sql``, instead of reporting them
-            (see :mod:`sql_guardrails.quoting`). False keeps the query as written and reports
+            (see :mod:`sql_ground.quoting`). False keeps the query as written and reports
             ``identifier_case`` issues for names the schema marks ``case_sensitive``.
         max_query_length: The most characters ``sql`` may have. A longer query is not parsed: the result holds
             one ``query_too_long`` error and nothing else (see :func:`query_length_issues`). None, the default,
@@ -242,9 +242,9 @@ def validate_lineage(
     check_values: bool = True,
     max_listed_values: int = 50,
 ) -> list[Issue]:
-    """Run the checks on an existing :class:`~sql_guardrails.lineage.QueryLineage` (made with the same schema).
+    """Run the checks on an existing :class:`~sql_ground.lineage.QueryLineage` (made with the same schema).
 
-    This reports ``identifier_case`` issues and never rewrites; use :func:`sql_guardrails.quoting.quote_identifiers`
+    This reports ``identifier_case`` issues and never rewrites; use :func:`sql_ground.quoting.quote_identifiers`
     on the same lineage for that.
     """
     _check_callbacks(value_lookup, value_search)

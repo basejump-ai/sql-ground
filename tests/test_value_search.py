@@ -9,8 +9,8 @@ from typing import Any
 
 import pytest
 
-from sql_guardrails import Guardrails, IssueCode, Predicate, Schema, Severity, SourceColumn, check, fuzzy_pattern
-from sql_guardrails.validate import validate
+from sql_ground import Guardrails, IssueCode, Predicate, Schema, Severity, SourceColumn, check, fuzzy_pattern
+from sql_ground.validate import validate
 
 SCHEMA = Schema.from_dict(
     {"schemas": {"crm": {"tables": {"leads": {"columns": {"id": "integer", "company": "text", "country": "text"}}}}}}

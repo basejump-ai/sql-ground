@@ -27,9 +27,9 @@ from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import Scope, build_scope, find_all_in_scope
 from sqlglot.schema import MappingSchema
 
-from sql_guardrails._dialects import get_dialect
-from sql_guardrails.errors import AnalysisError
-from sql_guardrails.schema import Column, Schema, Table
+from sql_ground._dialects import get_dialect
+from sql_ground.errors import AnalysisError
+from sql_ground.schema import Column, Schema, Table
 
 __all__ = [
     "PREDICATE_USAGES",
@@ -49,10 +49,10 @@ logger = logging.getLogger(__name__)
 
 LiteralValue = str | int | float | bool | None
 
-_ORIGINAL = "sql_guardrails_original"
-_TABLE_INDEX = "sql_guardrails_table"
-_WRITTEN_QUALIFIED = "sql_guardrails_qualified"
-_COLUMN_LIST = "sql_guardrails_column_list"
+_ORIGINAL = "sql_ground_original"
+_TABLE_INDEX = "sql_ground_table"
+_WRITTEN_QUALIFIED = "sql_ground_qualified"
+_COLUMN_LIST = "sql_ground_column_list"
 
 
 class Usage(str, Enum):

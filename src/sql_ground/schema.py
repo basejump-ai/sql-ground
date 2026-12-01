@@ -3,7 +3,7 @@
 Names are matched case-insensitively when a query is checked. Mark an identifier ``case_sensitive: true`` when
 the database only accepts its exact spelling (for example a Postgres column created as ``"Region"``), or
 ``case_sensitive: false`` when it does not. Left unset, the checks infer it from the spelling where the dialect
-makes that safe (see :func:`sql_guardrails.quoting.exact_spelling`).
+makes that safe (see :func:`sql_ground.quoting.exact_spelling`).
 
 Three ways to build a :class:`Schema`:
 
@@ -21,7 +21,7 @@ from typing import Any
 
 import yaml
 
-from sql_guardrails.errors import SchemaError
+from sql_ground.errors import SchemaError
 
 __all__ = ["Column", "Schema", "Table", "load_dbt_schema", "load_schema"]
 

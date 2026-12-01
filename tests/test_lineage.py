@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from sql_guardrails import AnalysisError, IssueCode, Schema, check
-from sql_guardrails.lineage import ColumnReference, QueryLineage, SourceColumn, Usage, analyze
+from sql_ground import AnalysisError, IssueCode, Schema, check
+from sql_ground.lineage import ColumnReference, QueryLineage, SourceColumn, Usage, analyze
 from tests.conftest import DIALECTS
 
 

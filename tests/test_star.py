@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from sql_guardrails import Guardrails, IssueCode, Schema, check, validate_sql
-from sql_guardrails.validate import star_issues
+from sql_ground import Guardrails, IssueCode, Schema, check, validate_sql
+from sql_ground.validate import star_issues
 from tests.conftest import DIALECTS
 
 

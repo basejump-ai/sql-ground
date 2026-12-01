@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from sql_guardrails import IssueCode, ReadOnlySQLError, UnsupportedDialectError
-from sql_guardrails.issues import Issue
-from sql_guardrails.security import (
+from sql_ground import IssueCode, ReadOnlySQLError, UnsupportedDialectError
+from sql_ground.issues import Issue
+from sql_ground.security import (
     DEFAULT_DENIED_FUNCTIONS,
     ReadOnlyPolicy,
     check_security,

@@ -7,8 +7,8 @@ from typing import Any
 import pytest
 import sqlglot
 
-from sql_guardrails import CheckFailedError, Guardrails, IssueCode, Schema, check, validate_sql
-from sql_guardrails.validate import query_length_issues
+from sql_ground import CheckFailedError, Guardrails, IssueCode, Schema, check, validate_sql
+from sql_ground.validate import query_length_issues
 from tests.conftest import DIALECTS
 
 SQL = "SELECT id FROM sales.orders WHERE region = 'CA'"

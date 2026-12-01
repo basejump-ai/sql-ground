@@ -6,11 +6,11 @@ static check of the SQL text. It does not replace connecting with a read-only da
 
 Two ways to use it:
 
-* :func:`ensure_read_only` raises :class:`~sql_guardrails.errors.ReadOnlySQLError` and returns the parsed
+* :func:`ensure_read_only` raises :class:`~sql_ground.errors.ReadOnlySQLError` and returns the parsed
   statement on success;
-* :func:`check_security` returns a :class:`~sql_guardrails.issues.CheckResult` and accepts extra
+* :func:`check_security` returns a :class:`~sql_ground.issues.CheckResult` and accepts extra
   :class:`Policy` objects, so further rules (for example table allow-lists built on
-  :mod:`sql_guardrails.lineage`) can be added without changing this module.
+  :mod:`sql_ground.lineage`) can be added without changing this module.
 """
 
 from __future__ import annotations
@@ -27,9 +27,9 @@ from sqlglot.dialects.mysql import MySQL
 from sqlglot.dialects.oracle import Oracle
 from sqlglot.dialects.snowflake import Snowflake
 
-from sql_guardrails._dialects import get_dialect
-from sql_guardrails.errors import ReadOnlySQLError
-from sql_guardrails.issues import CheckResult, Issue, IssueCode
+from sql_ground._dialects import get_dialect
+from sql_ground.errors import ReadOnlySQLError
+from sql_ground.issues import CheckResult, Issue, IssueCode
 
 __all__ = [
     "DEFAULT_DENIED_FUNCTIONS",
@@ -300,7 +300,7 @@ def ensure_read_only(
     extra_denied_functions: Iterable[str] = (),
     denied_functions: Iterable[str] | None = None,
 ) -> exp.Expr:
-    """Raise :class:`~sql_guardrails.errors.ReadOnlySQLError` unless ``sql`` is exactly one read-only query.
+    """Raise :class:`~sql_ground.errors.ReadOnlySQLError` unless ``sql`` is exactly one read-only query.
 
     Args:
         sql: The SQL text.
