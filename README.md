@@ -253,7 +253,9 @@ original text.
 How it works: identifiers are case-folded (keeping their original spelling), tables are matched to the schema,
 and sqlglot's own optimizer does the structural work: `qualify` qualifies columns, expands alias references
 and, with a schema, expands `*`; `optimizer.scope` builds the scopes; `sqlglot.lineage` traces references into
-CTEs, subqueries and set operations. The library adds what sqlglot does not do: resolving unqualified columns
+CTEs, subqueries and set operations. A `LATERAL (SELECT ...)` (T-SQL `CROSS APPLY` / `OUTER APPLY`) is resolved
+like a derived table, its correlated references reaching the `FROM` items before it; `LATERAL FLATTEN` and
+`UNNEST` are left to sqlglot. The library adds what sqlglot does not do: resolving unqualified columns
 that `qualify` leaves alone (to the only source in scope, or by schema lookup, which also detects ambiguity),
 the `direct` flag, and predicate and literal extraction. Without a schema, a `*` over a single table is still
 traced by name; a `*` over a join is not.
@@ -860,7 +862,8 @@ Read these before relying on the library for safety.
   test suite only pins what sqlglot does.)
 - **Lineage gaps.** These are reported as `untraceable` (a warning in validation), never guessed:
   a `*` over a join when no schema is given; recursive CTEs (only partly traced); `VALUES`, `UNNEST` and table
-  functions; DuckDB file reads; `PIVOT` output columns. Paths into semi-structured columns (`payload:city`) are attributed to the
+  functions; DuckDB file reads; `PIVOT` output columns; a `LATERAL` subquery's column list (`AS l(a, b)`), and a
+  lateral column that is a column of a `FROM` item before it (`LATERAL (SELECT c.tier ...)`). Paths into semi-structured columns (`payload:city`) are attributed to the
   top-level column and not grounded.
 - **Grounding gaps.** Not checked: numeric literals, functions other than `LOWER`/`UPPER`/`TRIM`, expression
   aliases, `USING` join columns (sqlglot rewrites them as `COALESCE`), `= ANY(ARRAY[...])`, `LIKE ANY`,

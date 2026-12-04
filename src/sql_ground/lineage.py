@@ -1,9 +1,9 @@
 """Column lineage at the level of individual predicates.
 
 :func:`analyze` returns, for every column reference in a query, the physical ``schema.table.column`` it comes
-from (traced through table aliases, CTEs, derived tables, set operations and expression aliases), where in the
-query it is used, and, when it is compared in a predicate, the operator, the literal values, any cast and the
-functions wrapped around it.
+from (traced through table aliases, CTEs, derived tables, ``LATERAL`` subqueries, set operations and expression
+aliases), where in the query it is used, and, when it is compared in a predicate, the operator, the literal values,
+any cast and the functions wrapped around it.
 
 How it works: every identifier is case-folded (the original spelling is kept), tables are matched against the
 schema, and sqlglot's ``qualify`` pass qualifies columns, expands aliases and, with a schema, expands ``*``.
@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, cast
 
@@ -459,7 +459,39 @@ def _is_file_read(name: str, db: str | None, catalog: str | None, dialect: str) 
 
 
 def _selected_sources(scope: Scope) -> dict[str, Any]:
-    return {alias: source for alias, (_, source) in scope.selected_sources.items()}
+    return {alias: _lateral_query(source) for alias, (_, source) in scope.selected_sources.items()}
+
+
+def _lateral_query(source: Any) -> Any:
+    """For a ``LATERAL (SELECT ...)`` (or T-SQL ``APPLY``) source, the scope of its query, so its columns resolve
+    like those of an ordinary derived table. sqlglot gives the source a table-function scope, whose columns are
+    unknown, with the query as its child. Any other source, ``LATERAL FLATTEN`` included, is returned as is."""
+    if isinstance(source, Scope):
+        query = _lateral_subquery(source.expression)
+        if query is not None:
+            for child in source.subquery_scopes:
+                if child.expression is query:
+                    return child
+    return source
+
+
+def _is_query_lateral(node: Any) -> bool:
+    """True for ``LATERAL (SELECT ...)`` and T-SQL ``APPLY (SELECT ...)``, not for ``LATERAL FLATTEN(...)``."""
+    return isinstance(node, exp.Lateral) and isinstance(node.this, exp.Subquery)
+
+
+def _lateral_subquery(node: Any) -> exp.Expr | None:
+    """The query of a ``LATERAL (SELECT ...)`` whose output columns are its projections' names, else None.
+
+    A column list (``LATERAL (...) AS l(x)``) renames them, and qualify does not apply the renaming to a lateral as
+    it does to a derived table, so such a lateral is left unresolved."""
+    if not _is_query_lateral(node):
+        return None
+    for alias in (node.args.get("alias"), node.this.args.get("alias")):
+        if isinstance(alias, exp.TableAlias) and alias.columns:
+            return None
+    query: exp.Expr = node.this.this
+    return query
 
 
 def _find_source(scope: Scope, alias: str) -> Any:
@@ -691,9 +723,31 @@ def _is_star_leaf(node: Node) -> bool:
     return not node.downstream and (node.name == "*" or node.name.endswith(".*"))
 
 
-def _trace(column_name: str, scope: Scope, context: _Context) -> tuple[list[SourceColumn], bool]:
+def _lateral_scope(node: Any, scope: Scope) -> Scope | None:
+    """The scope of the query of a ``LATERAL (SELECT ...)`` node, if it is one, found from the root of the scope
+    tree ``scope`` belongs to (a lateral can sit in a CTE that ``scope`` reads)."""
+    query = _lateral_subquery(node)
+    if query is None:
+        return None
+    root = scope
+    while root.parent is not None:
+        root = root.parent
+    return next((child for child in root.traverse() if child.expression is query), None)
+
+
+def _column_name(node_name: str) -> str:
+    """The column of a lineage node name such as ``"l"."t"``."""
+    try:
+        return sqlglot.parse_one(node_name, into=exp.Column).name
+    except sqlglot_errors.ParseError:
+        return node_name.rsplit(".", 1)[-1]
+
+
+def _trace(column_name: str, scope: Scope, context: _Context, depth: int = 0) -> tuple[list[SourceColumn], bool]:
     """Trace output column ``column_name`` of ``scope`` to physical columns. Returns the sources and whether
     every path could be followed to a physical table."""
+    if depth > 100 or _is_query_lateral(scope.expression):
+        return [], False  # a lateral _lateral_query could not open: its columns are unknown
     try:
         root = to_node(column_name, scope=scope, dialect=context.dialect, schema=context.mapping)
     except (sqlglot_errors.SqlglotError, ValueError, KeyError) as e:
@@ -710,6 +764,20 @@ def _trace(column_name: str, scope: Scope, context: _Context) -> tuple[list[Sour
         if key in seen:
             return
         seen.add(key)
+        if _is_query_lateral(node.source):
+            # sqlglot.lineage treats a lateral like a table function, fed by every column inside it; trace the
+            # column through the lateral's query instead.
+            lateral = _lateral_scope(node.source, scope)
+            if lateral is None:
+                complete = False
+                return
+            traced, traced_complete = _trace(_column_name(node.name), lateral, context, depth + 1)
+            complete = complete and traced_complete and bool(traced)
+            for found in traced:
+                found = found if direct else replace(found, direct=False)
+                if found not in sources:
+                    sources.append(found)
+            return
         if node.downstream:
             step_direct = direct and _is_direct_step(node)
             star_tables = [c for c in node.downstream if _is_star_leaf(c)]
