@@ -102,4 +102,4 @@ src_paths = ["src", "tests"]
 skip = "*.lock,./.venv,./dist,./build,./htmlcov"
 # Deliberate misspellings in examples and tests (an LLM's typo'd column and key names), "unparseable", a
 # standard variant spelling, and "iif", T-SQL's IIF function.
-ignore-words-list = "amont,regon,colums,unparseable,iif"
+ignore-words-list = "amont,regon,colums,shiped,unparseable,iif"

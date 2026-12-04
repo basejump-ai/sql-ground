@@ -755,11 +755,16 @@ class _Grounder:
         all_values = list(dict.fromkeys(v for _, values in candidates for v in values))
         suggestions: list[str] = []
         hints = []
+        listed_already = {literal.casefold() for literal in detail.found}
+        misspelled = False
         for literal in unmatched:
             found = suggest_values(literal, all_values)
             suggestions.extend(s for s in found if s not in suggestions)
             if found:
                 hints.append(f"for '{literal}' did you mean {' or '.join(repr(s) for s in found)}?")
+            # A close match that the list does not already hold suggests a misspelling rather than a deliberate
+            # extra value.
+            misspelled = misspelled or any(s.casefold() not in listed_already for s in found)
         pattern = predicate.operator in _PATTERN_OPERATORS
         listed = _quote_values(unmatched)
         one = len(unmatched) == 1
@@ -780,8 +785,21 @@ class _Grounder:
             what = (
                 f"{listed}, which is not one of its values" if one else (f"{listed}, which are not among its values")
             )
+        severity = Severity.ERROR
         if detail.negated:
             effect = " so the condition excludes nothing"
+        elif detail.partial_in_list:
+            # Other literals of the list match, so the comparison still selects rows: an extra value listed
+            # for data that may appear later is common in correct queries and is only a note, unless it looks
+            # like a misspelling of a value the list does not hold.
+            others = _quote_values(detail.found)
+            effect = (
+                f" but the other values in the list ({others}) match, so the query still returns rows for them"
+                if detail.context is ValueContext.FILTER
+                else f" but the other values in the list ({others}) match, so the comparison is still true for them"
+            )
+            if not misspelled:
+                severity = Severity.WARNING
         elif detail.context is ValueContext.CASE:
             effect = " so that CASE condition is never true for it"
         elif detail.context is ValueContext.EXPRESSION:
@@ -791,6 +809,8 @@ class _Grounder:
         message = f"In {clause}, {target} is compared with {what},{effect}."
         if hints:
             message += " " + " ".join(hint[0].upper() + hint[1:] for hint in hints)
+        if severity is Severity.WARNING:
+            message += f" This is fine if {'it is' if one else 'they are'} listed on purpose."
         if partial:
             if not all_values:
                 message += (
@@ -817,6 +837,7 @@ class _Grounder:
         return Issue(
             code=IssueCode.UNKNOWN_VALUE,
             message=message,
+            severity=severity,
             identifier=names[0] if len(names) == 1 else ", ".join(names),
             location=location,
             suggestions=tuple(suggestions),

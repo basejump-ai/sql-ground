@@ -330,7 +330,7 @@ silently.
 | `unknown_column` / `ambiguous_column` | error | No source, or several sources, have the column |
 | `identifier_case` | error | A case-sensitive identifier is spelled so the database would not find it (with auto-quoting on, only when the rewrite was refused) |
 | `select_star` | error | A select list uses `*` (only with `reject_star=True`) |
-| `unknown_value` | error | A literal compared with a column is not among its known values |
+| `unknown_value` | error or warning | A literal compared with a column is not among its known values (a warning for an extra value in an `IN` list whose other values match, see below) |
 | `unresolved_column` | warning | A reference could not be traced to a table (for example `VALUES`, `UNNEST`) |
 | `value_lookup_failed` | warning | The value callback raised; that column was not grounded |
 
@@ -360,6 +360,13 @@ findings without reading the message. Every other issue has `value_detail=None`.
   condition is never true, rather than that the query returns no rows.
 - **Negation.** A value that does not exist in `!=`, `NOT IN` or `NOT LIKE` is reported too, as a condition that
   excludes nothing. With `value_search` this relies on the callback's contract below.
+- **`IN` lists that partly match.** When some literals of an `IN` list occur and others do not, as in
+  `kind IN ('sale', 'capture', 'refund')` on a column holding `sale` and `capture`, the query still returns rows.
+  The absent literals are reported as a **warning** (so `ok` stays True and `feedback(include_warnings=False)`
+  leaves them out) whose message says the other listed values match: listing a value for data that may appear
+  later is common in correct queries. It stays an **error** when an absent literal has a close match the list
+  does not already hold (`status IN ('open', 'shiped')` suggests `'shipped'`), since that looks like a
+  misspelling, and when none of the listed values occur. `NOT IN` lists are unchanged.
 - **Case-insensitive comparisons.** `LOWER`, `UPPER`, `TRIM`, `LTRIM` and `RTRIM` around the column are applied
   to the known values first, so `LOWER(status) = 'Open'` is reported (it can never match) with the suggestion
   `'open'`. `ILIKE` ignores case. In `mysql` and `tsql`, whose default collations are case-insensitive, all

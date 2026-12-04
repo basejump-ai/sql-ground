@@ -72,9 +72,11 @@ def test_is_distinct_from_is_negated_and_double_negation_is_not(dialect: str, sa
 @pytest.mark.parametrize(
     ("sql", "location"),
     [
-        pytest.param("SELECT CASE WHEN status = 'opn' THEN 1 ELSE 0 END AS f FROM sales.orders", "SELECT", id="select"),
         pytest.param(
-            "SELECT SUM(CASE WHEN status IN ('open', 'opn') THEN amount END) AS f FROM sales.orders",
+            "SELECT CASE WHEN status = 'opn' THEN 1 ELSE 0 END AS f FROM sales.orders", "SELECT", id="select"
+        ),
+        pytest.param(
+            "SELECT SUM(CASE WHEN status IN ('opn', 'shiped') THEN amount END) AS f FROM sales.orders",
             "SELECT",
             id="aggregate",
         ),
@@ -172,7 +174,9 @@ def test_other_issues_have_no_value_detail(sales_schema: Schema) -> None:
 def test_issue_stays_backward_compatible() -> None:
     # Existing positional and keyword constructors, equality and asdict keep working.
     issue = Issue(IssueCode.UNKNOWN_VALUE, "m", Severity.ERROR, "t.c", "WHERE", ("a",))
-    assert issue == Issue(code=IssueCode.UNKNOWN_VALUE, message="m", identifier="t.c", location="WHERE", suggestions=("a",))
+    assert issue == Issue(
+        code=IssueCode.UNKNOWN_VALUE, message="m", identifier="t.c", location="WHERE", suggestions=("a",)
+    )
     assert issue.value_detail is None
     detail = ValueDetail(columns=("t.c",), operator="=", negated=False, context=ValueContext.FILTER, literals=("x",))
     assert dataclasses.asdict(dataclasses.replace(issue, value_detail=detail))["value_detail"]["context"] == "filter"
