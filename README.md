@@ -338,6 +338,10 @@ silently.
 Security issues use `parse_error`, `empty_query`, `multiple_statements`, `not_a_query`, `forbidden_operation`,
 `executable_comment` and `denied_function`.
 
+An `unknown_table` lists up to three `suggestions`, best first: a table with the same name in another schema or
+database (`main.country_codes` for `staging.country_codes`), then tables with a close name in the schema the query
+named, then close qualified names (or, when there are none, close names in any schema).
+
 A value finding also carries `value_detail`, a `ValueDetail` with the comparison in fields, so a caller can sort
 findings without reading the message. Every other issue has `value_detail=None`.
 

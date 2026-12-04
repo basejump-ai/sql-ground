@@ -96,3 +96,94 @@ def test_table_functions_stay_unverifiable(sql: str, dialect: str, sales_schema:
     result = check(sql, dialect, sales_schema)
     assert result.ok, result.feedback()
     assert set(result.codes()) == {IssueCode.UNRESOLVED_COLUMN}
+
+
+# Unknown-table suggestions
+
+DBT = Schema.from_dict(
+    {
+        "databases": {
+            "apple_store": {
+                "schemas": {
+                    "main": {
+                        "tables": {
+                            "apple_store_country_codes": {"columns": {"code": "text"}},
+                            "app": {"columns": {"id": "integer"}},
+                        }
+                    },
+                    "main_apple_store_source": {
+                        "tables": {
+                            "stg_apple_store_country": {"columns": {"id": "integer"}},
+                            "stg_apple_store_app": {"columns": {"id": "integer"}},
+                            "stg_apple_store_country_tmp": {"columns": {"id": "integer"}},
+                            "apple_store_country_code_map": {"columns": {"id": "integer"}},
+                        }
+                    },
+                }
+            }
+        }
+    }
+)
+
+
+def suggestions_for(sql: str, schema: Schema, dialect: str = "duckdb") -> tuple[str, ...]:
+    [issue] = [issue for issue in validate(sql, dialect, schema).issues if issue.code is IssueCode.UNKNOWN_TABLE]
+    return issue.suggestions
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        "main_apple_store_source.apple_store_country_codes",
+        "apple_store.main_apple_store_source.apple_store_country_codes",
+        '"apple_store"."main_apple_store_source"."apple_store_country_codes"',
+    ],
+)
+def test_same_table_name_in_another_schema_is_suggested_first(table: str) -> None:
+    suggestions = suggestions_for(f"SELECT code FROM {table}", DBT)
+    assert suggestions[0] == "apple_store.main.apple_store_country_codes"
+    # Then close names in the schema the query named.
+    assert suggestions[1] == "apple_store.main_apple_store_source.apple_store_country_code_map"
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_same_name_in_several_schemas_comes_before_close_names(dialect: str) -> None:
+    schema = Schema.from_dict(
+        {
+            "schemas": {
+                "staging": {"tables": {"orders": {"columns": {"id": "integer"}}}},
+                "archive": {"tables": {"orders": {"columns": {"id": "integer"}}}},
+                "sales": {"tables": {"orders_daily": {"columns": {"id": "integer"}}}},
+            }
+        }
+    )
+    assert suggestions_for("SELECT id FROM sales.orders", schema, dialect) == (
+        "staging.orders",
+        "archive.orders",
+        "sales.orders_daily",
+    )
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_close_names_in_the_named_schema_come_before_other_schemas(dialect: str) -> None:
+    schema = Schema.from_dict(
+        {
+            "schemas": {
+                "mart": {"tables": {"customer_orders": {"columns": {"id": "integer"}}}},
+                "mart_v2": {"tables": {"customer_order": {"columns": {"id": "integer"}}}},
+            }
+        }
+    )
+    assert suggestions_for("SELECT id FROM mart.customer_ordrs", schema, dialect) == (
+        "mart.customer_orders",
+        "mart_v2.customer_order",
+    )
+
+
+def test_suggestions_without_a_same_name_table_are_unchanged(sales_schema: Schema) -> None:
+    assert suggestions_for("SELECT id FROM sales.customer", sales_schema, "postgres") == (
+        "sales.customers",
+        "sales.orders",
+    )
+    assert suggestions_for("SELECT id FROM crm.customer", sales_schema, "postgres") == ("sales.customers",)
+    assert suggestions_for("SELECT id FROM nothing_like_it", sales_schema, "postgres") == ()

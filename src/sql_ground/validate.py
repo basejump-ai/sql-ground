@@ -58,12 +58,13 @@ from sql_ground.lineage import (
     Predicate,
     QueryLineage,
     SourceColumn,
+    TableReference,
     Usage,
     _parse_query,
     analyze,
 )
 from sql_ground.quoting import BLOCKING_CODES, quote_identifiers
-from sql_ground.schema import Column, Schema
+from sql_ground.schema import Column, Schema, Table
 
 __all__ = [
     "ValueLookup",
@@ -284,16 +285,38 @@ def _did_you_mean(suggestions: Sequence[str]) -> str:
     return " Did you mean " + " or ".join(f"`{s}`" for s in suggestions) + "?"
 
 
+def _tables_named(names: Iterable[str], tables: Sequence[Table]) -> list[str]:
+    """The qualified names of ``tables`` whose name is one of ``names``, in the order of ``names``."""
+    return [table.qualified_name for name in names for table in tables if table.name.casefold() == name.casefold()]
+
+
+def _table_suggestions(ref: TableReference, schema: Schema, n: int = 3) -> tuple[str, ...]:
+    """The schema tables an unknown table reference most plausibly meant, best first: a table of the same name in
+    another schema or database, then tables with a close name in the schema the reference names, then close
+    qualified names (or, when there are none, close names in any schema)."""
+    tables = list(schema.tables)
+    ranked = _tables_named([ref.name], tables)
+    if ref.schema:
+        same_schema = [
+            table
+            for table in tables
+            if (table.schema or "").casefold() == ref.schema.casefold()
+            and (not ref.database or (table.database or "").casefold() == ref.database.casefold())
+        ]
+        ranked += _tables_named(_suggest_names(ref.name, [table.name for table in same_schema], n), same_schema)
+    close = list(_suggest_names(ref.qualified_name, [table.qualified_name for table in tables], n))
+    if not close:
+        close = _tables_named(_suggest_names(ref.name, [table.name for table in tables], n), tables)
+    ranked += close
+    return tuple(dict.fromkeys(ranked))[:n]
+
+
 def _table_issues(lineage: QueryLineage, schema: Schema, dialect: Any) -> list[Issue]:
     issues = []
     dialect_name = lineage.dialect
-    qualified = [table.qualified_name for table in schema.tables]
     for ref in lineage.tables:
         if not ref.matches:
-            suggestions = _suggest_names(ref.qualified_name, qualified)
-            if not suggestions:
-                close_names = {name.casefold() for name in _suggest_names(ref.name, [t.name for t in schema.tables])}
-                suggestions = tuple(t.qualified_name for t in schema.tables if t.name.casefold() in close_names)[:3]
+            suggestions = _table_suggestions(ref, schema)
             issues.append(
                 Issue(
                     code=IssueCode.UNKNOWN_TABLE,
