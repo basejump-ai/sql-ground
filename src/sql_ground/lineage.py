@@ -166,6 +166,8 @@ class Predicate:
         casts: Types the column is cast to on the way, innermost first.
         sql: The comparison as written.
         has_subquery: The other side is a subquery (``IN (SELECT ...)``).
+        in_case: The comparison is (part of) the condition of a ``CASE WHEN`` branch, or of ``IF``, ``IFF`` or
+            ``IIF``, so it picks a branch rather than filtering rows.
     """
 
     operator: str
@@ -175,6 +177,7 @@ class Predicate:
     casts: tuple[str, ...] = ()
     sql: str = ""
     has_subquery: bool = False
+    in_case: bool = False
 
     @property
     def cast(self) -> str | None:
@@ -583,11 +586,16 @@ def _predicate(column: exp.Column, dialect: str) -> Predicate | None:
         elif isinstance(other, (exp.Subquery, exp.Query)):
             has_subquery = True
 
+    # sqlglot parses NOT LIKE and NOT ILIKE as the comparison with negate=True in some dialects and inside a NOT
+    # in others; each NOT around the comparison flips it again.
+    negated = bool(parent.args.get("negate"))
+    rendered: exp.Expr = parent
     outer = parent.parent
-    while isinstance(outer, exp.Paren):
+    while isinstance(outer, (exp.Paren, exp.Not)):
+        if isinstance(outer, exp.Not):
+            negated = not negated
+            rendered = outer
         outer = outer.parent
-    negated = isinstance(outer, exp.Not)
-    rendered = outer if negated and outer is not None else parent
     return Predicate(
         operator=operator,
         values=tuple(values),
@@ -596,7 +604,20 @@ def _predicate(column: exp.Column, dialect: str) -> Predicate | None:
         casts=tuple(casts),
         sql=_restore(rendered, dialect),
         has_subquery=has_subquery,
+        in_case=_in_case_condition(parent),
     )
+
+
+def _in_case_condition(comparison: exp.Expr) -> bool:
+    """True when ``comparison`` is, or is part of, the condition of a CASE WHEN branch or of IF/IFF/IIF (sqlglot
+    parses all of them as ``exp.If``) in its own query."""
+    child: exp.Expr = comparison
+    parent = comparison.parent
+    while parent is not None and not isinstance(parent, (exp.Query, exp.Subquery)):
+        if isinstance(parent, exp.If) and child.arg_key == "this":
+            return True
+        child, parent = parent, parent.parent
+    return False
 
 
 # Tracing

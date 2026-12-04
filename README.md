@@ -229,7 +229,7 @@ for ref in lineage.filters():
 
 ```text
 r where ['sales.orders.region']
-Predicate(operator='IN', values=('calif', 'texas'), negated=False, functions=('LOWER',), casts=(), sql="LOWER(r) IN ('calif', 'texas')", has_subquery=False)
+Predicate(operator='IN', values=('calif', 'texas'), negated=False, functions=('LOWER',), casts=(), sql="LOWER(r) IN ('calif', 'texas')", has_subquery=False, in_case=False)
 ```
 
 `analyze(sql, dialect, schema=None)` returns a `QueryLineage` with:
@@ -337,14 +337,29 @@ silently.
 Security issues use `parse_error`, `empty_query`, `multiple_statements`, `not_a_query`, `forbidden_operation`,
 `executable_comment` and `denied_function`.
 
+A value finding also carries `value_detail`, a `ValueDetail` with the comparison in fields, so a caller can sort
+findings without reading the message. Every other issue has `value_detail=None`.
+
+| Field | Meaning |
+| --- | --- |
+| `columns` | The physical columns checked, qualified (several for a `UNION`) |
+| `operator` | `=`, `!=`, `IN`, `LIKE`, `ILIKE`, `IS NOT DISTINCT FROM` or `IS DISTINCT FROM` (`<>` is `!=`, `NOT IN` is `IN`) |
+| `negated` | The comparison excludes the rows that match: `!=`, `<>`, `NOT IN`, `NOT LIKE`, `IS DISTINCT FROM` |
+| `context` | `ValueContext.FILTER` (a `WHERE`, `JOIN ... ON`, `HAVING` or `QUALIFY` condition), `ValueContext.CASE` (the condition of a `CASE WHEN`, `IF`, `IFF` or `IIF`, in any clause) or `ValueContext.EXPRESSION` (anything else, such as `SELECT status = 'open'`) |
+| `literals` | The comparison's distinct string literals |
+| `missing` / `found` | The literals that match no known value, and those that do |
+
+`partial_in_list` is True for an `IN` list (not `NOT IN`) that has both.
+
 ### How value grounding decides
 
 - **Which comparisons.** `=`, `!=`/`<>`, `IN` and `NOT IN` need an exact match. `LIKE` and `ILIKE` patterns
   must match at least one known value (`%`, `_`, backslash escapes). Range comparisons, `BETWEEN`, `IS`,
   `SIMILAR TO`, regular expressions, `= ANY(ARRAY[...])`, `LIKE ANY` and row-value `IN` are not checked.
-  Literals in a `CASE WHEN` condition are checked like any other comparison.
-- **Negation.** A value that does not exist in `!=` or `NOT IN` is reported too, as a condition that excludes
-  nothing. With `value_search` this relies on the callback's contract below.
+  Literals in a `CASE WHEN` condition are checked like any other comparison; the message then says the `CASE`
+  condition is never true, rather than that the query returns no rows.
+- **Negation.** A value that does not exist in `!=`, `NOT IN` or `NOT LIKE` is reported too, as a condition that
+  excludes nothing. With `value_search` this relies on the callback's contract below.
 - **Case-insensitive comparisons.** `LOWER`, `UPPER`, `TRIM`, `LTRIM` and `RTRIM` around the column are applied
   to the known values first, so `LOWER(status) = 'Open'` is reported (it can never match) with the suggestion
   `'open'`. `ILIKE` ignores case. In `mysql` and `tsql`, whose default collations are case-insensitive, all
@@ -404,7 +419,7 @@ With more than `max_listed_values` values the message quotes a sample. For high-
 `value_search` instead.
 
 - `value_search(column, predicate)` is also given the `Predicate`: `operator`, `values` (the literals),
-  `negated`, `functions` (such as `("LOWER",)`) and `casts`. It returns **the column's values that could equal
+  `negated` (wrapped in `NOT`: `NOT IN`, `NOT LIKE`), `functions` (such as `("LOWER",)`), `casts` and `in_case`. It returns **the column's values that could equal
   or match any of the literals**, and may return more (similar values, a sample). That lets you run a narrowing
   query instead of fetching every value. Return raw stored values: the predicate's `LOWER`, `UPPER` and `TRIM`
   are applied to them here. It is called at most once per column and predicate per check (results depend on the

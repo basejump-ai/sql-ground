@@ -23,7 +23,7 @@ from sql_ground.errors import (
     UnsupportedDialectError,
 )
 from sql_ground.guardrails import Guardrails, check
-from sql_ground.issues import CheckResult, Fix, Issue, IssueCode, Severity
+from sql_ground.issues import CheckResult, Fix, Issue, IssueCode, Severity, ValueContext, ValueDetail
 from sql_ground.lineage import Predicate, QueryLineage, SourceColumn
 from sql_ground.lineage import analyze as analyze_lineage
 from sql_ground.schema import Column, Schema, Table, load_dbt_schema, load_schema
@@ -53,6 +53,8 @@ __all__ = [
     "SourceColumn",
     "Table",
     "UnsupportedDialectError",
+    "ValueContext",
+    "ValueDetail",
     "ValueLookup",
     "ValueSearch",
     "__version__",

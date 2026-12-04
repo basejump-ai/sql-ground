@@ -51,8 +51,9 @@ from sqlglot import exp
 
 from sql_ground._dialects import CASE_INSENSITIVE_COLLATION_DIALECTS, get_dialect, quote, resolved_spelling
 from sql_ground.errors import AnalysisError
-from sql_ground.issues import CheckResult, Issue, IssueCode, Severity
+from sql_ground.issues import CheckResult, Issue, IssueCode, Severity, ValueContext, ValueDetail
 from sql_ground.lineage import (
+    PREDICATE_USAGES,
     ColumnReference,
     Predicate,
     QueryLineage,
@@ -713,13 +714,17 @@ class _Grounder:
             candidates.append((source, list(dict.fromkeys(transformed))))
 
         case_insensitive = predicate.operator == "ILIKE" or self.dialect in CASE_INSENSITIVE_COLLATION_DIALECTS
+        literals = list(dict.fromkeys(predicate.string_values))
         unmatched = [
             literal
-            for literal in dict.fromkeys(predicate.string_values)
+            for literal in literals
             if not any(self._matches(literal, predicate, values, case_insensitive) for _, values in candidates)
         ]
         if unmatched:
-            issues.append(self._issue(reference, predicate, candidates, unmatched, partial))
+            detail = _value_detail(
+                reference, predicate, [source for source, _ in candidates], literals, missing=unmatched
+            )
+            issues.append(self._issue(reference, predicate, candidates, detail, partial))
         return issues
 
     @staticmethod
@@ -737,9 +742,10 @@ class _Grounder:
         reference: ColumnReference,
         predicate: Predicate,
         candidates: list[tuple[SourceColumn, list[str]]],
-        unmatched: list[str],
+        detail: ValueDetail,
         partial: bool,
     ) -> Issue:
+        unmatched = list(detail.missing)
         location = _location(reference)
         clause = _where(reference)
         names = [source.qualified_name for source, _ in candidates]
@@ -774,11 +780,14 @@ class _Grounder:
             what = (
                 f"{listed}, which is not one of its values" if one else (f"{listed}, which are not among its values")
             )
-        effect = (
-            " so the condition excludes nothing"
-            if predicate.negated or predicate.operator in ("!=", "IS DISTINCT FROM")
-            else " so the query will return no rows for it"
-        )
+        if detail.negated:
+            effect = " so the condition excludes nothing"
+        elif detail.context is ValueContext.CASE:
+            effect = " so that CASE condition is never true for it"
+        elif detail.context is ValueContext.EXPRESSION:
+            effect = " so the comparison is never true for it"
+        else:
+            effect = " so the query will return no rows for it"
         message = f"In {clause}, {target} is compared with {what},{effect}."
         if hints:
             message += " " + " ".join(hint[0].upper() + hint[1:] for hint in hints)
@@ -811,4 +820,35 @@ class _Grounder:
             identifier=names[0] if len(names) == 1 else ", ".join(names),
             location=location,
             suggestions=tuple(suggestions),
+            value_detail=detail,
         )
+
+
+def _is_negated(predicate: Predicate) -> bool:
+    """True when the comparison excludes the rows that match: ``!=``, ``NOT IN``, ``NOT LIKE`` and so on, but
+    not ``NOT (x != 'a')``."""
+    return predicate.negated != (predicate.operator in ("!=", "IS DISTINCT FROM"))
+
+
+def _value_detail(
+    reference: ColumnReference,
+    predicate: Predicate,
+    sources: Sequence[SourceColumn],
+    literals: Sequence[str],
+    missing: Sequence[str] = (),
+) -> ValueDetail:
+    if predicate.in_case:
+        context = ValueContext.CASE
+    elif reference.usage in PREDICATE_USAGES:
+        context = ValueContext.FILTER
+    else:
+        context = ValueContext.EXPRESSION
+    return ValueDetail(
+        columns=tuple(source.qualified_name for source in sources),
+        operator=predicate.operator,
+        negated=_is_negated(predicate),
+        context=context,
+        literals=tuple(literals),
+        missing=tuple(missing),
+        found=tuple(literal for literal in literals if literal not in missing) if missing else (),
+    )
