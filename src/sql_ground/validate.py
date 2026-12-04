@@ -21,7 +21,10 @@ Value grounding rules:
 * Known values come from the schema (``Column.values``) or, if the schema has none, from a callback:
   ``value_lookup(column)`` returns all of the column's values; ``value_search(column, predicate)`` returns the
   values that could match the predicate's literals (and may return more). A column with no known values is
-  skipped. A callback that raises gives a ``value_lookup_failed`` warning and the column is skipped.
+  skipped. A callback that raises gives a ``value_lookup_failed`` warning and the column is skipped. A callback
+  that returns :data:`EMPTY_COLUMN` (the column holds no non-null value) gives an ``unverified_value`` warning.
+* In an ``IN`` list some of whose literals match, the absent literals are a warning, not an error, unless one
+  has a close match the list does not hold.
 * ``=``, ``!=``, ``IN`` and ``NOT IN`` need an exact match. ``LIKE`` and ``ILIKE`` patterns must match at least
   one known value (``%`` and ``_`` wildcards; ``\\`` escapes them). ``SIMILAR TO``, regular expressions, range
   comparisons, ``BETWEEN`` and ``IS`` are not checked.
@@ -44,6 +47,7 @@ import logging
 import re
 import string
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from enum import Enum
 from typing import Any
 
 from sqlglot import errors as sqlglot_errors
@@ -67,8 +71,10 @@ from sql_ground.quoting import BLOCKING_CODES, quote_identifiers
 from sql_ground.schema import Column, Schema, Table
 
 __all__ = [
+    "EMPTY_COLUMN",
     "ValueLookup",
     "ValueSearch",
+    "ValueSignal",
     "fuzzy_pattern",
     "query_length_issues",
     "star_issues",
@@ -79,13 +85,27 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-ValueLookup = Callable[[SourceColumn], Iterable[Any] | None]
-"""Called with a physical column; returns all of its distinct values, or None if they are unknown."""
 
-ValueSearch = Callable[[SourceColumn, Predicate], Iterable[Any] | None]
+class ValueSignal(Enum):
+    """What a value callback can return instead of values."""
+
+    EMPTY_COLUMN = "empty_column"
+    """The column has no data to check against: the table is empty or the column holds only NULL."""
+
+
+EMPTY_COLUMN = ValueSignal.EMPTY_COLUMN
+"""Return this from ``value_lookup`` or ``value_search`` when the column holds no non-null value at all. The
+literals compared with it are then reported as one ``unverified_value`` warning, not as ``unknown_value``."""
+
+ValueLookup = Callable[[SourceColumn], Iterable[Any] | ValueSignal | None]
+"""Called with a physical column; returns all of its distinct values, :data:`EMPTY_COLUMN` when it has none, or
+None if they are unknown."""
+
+ValueSearch = Callable[[SourceColumn, Predicate], Iterable[Any] | ValueSignal | None]
 """Called with a physical column and the predicate comparing it with literals; returns the column's values
-that could equal or match any of the predicate's string literals (more are allowed), or None if unknown.
-Return the column's raw values: the predicate's ``LOWER``/``UPPER``/``TRIM`` are applied to them here."""
+that could equal or match any of the predicate's string literals (more are allowed), :data:`EMPTY_COLUMN` when
+the column holds no non-null value at all, or None if unknown. Return the column's raw values: the predicate's
+``LOWER``/``UPPER``/``TRIM`` are applied to them here."""
 
 _EXACT_OPERATORS = frozenset({"=", "!=", "IN", "IS NOT DISTINCT FROM", "IS DISTINCT FROM"})
 _PATTERN_OPERATORS = frozenset({"LIKE", "ILIKE"})
@@ -651,14 +671,14 @@ class _Grounder:
         self.value_lookup = value_lookup
         self.value_search = value_search
         self.max_listed_values = max_listed_values
-        self.cache: dict[_ValueKey, list[str] | None] = {}
+        self.cache: dict[_ValueKey, list[str] | ValueSignal | None] = {}
         self.failed: set[str] = set()
 
     def _schema_column(self, source: SourceColumn) -> Column | None:
         table = self.schema.table(source.table, schema=source.schema, database=source.database)
         return table.column(source.column) if table is not None else None
 
-    def _fetch(self, source: SourceColumn, predicate: Predicate) -> Iterable[Any] | None:
+    def _fetch(self, source: SourceColumn, predicate: Predicate) -> Iterable[Any] | ValueSignal | None:
         if self.value_search is not None:
             return self.value_search(source, predicate)
         assert self.value_lookup is not None
@@ -666,9 +686,9 @@ class _Grounder:
 
     def _known_values(
         self, source: SourceColumn, column: Column, predicate: Predicate
-    ) -> tuple[list[str] | None, bool, Issue | None]:
-        """The values to compare with, whether they may be only some of the column's values, and an issue
-        when the callback failed."""
+    ) -> tuple[list[str] | ValueSignal | None, bool, Issue | None]:
+        """The values to compare with (or :data:`EMPTY_COLUMN`), whether they may be only some of the column's
+        values, and an issue when the callback failed."""
         if column.values is not None:
             return [str(v) for v in column.values if v is not None], False, None
         if self.value_lookup is None and self.value_search is None:
@@ -701,7 +721,10 @@ class _Grounder:
                         ),
                     )
                 return None, partial, None
-            self.cache[key] = None if found is None else [str(v) for v in found if v is not None]
+            if found is None or isinstance(found, ValueSignal):
+                self.cache[key] = found
+            else:
+                self.cache[key] = [str(v) for v in found if v is not None]
         return self.cache[key], partial, None
 
     def check(self, reference: ColumnReference) -> list[Issue]:
@@ -730,6 +753,9 @@ class _Grounder:
                 issues.append(issue)
             if values is None:
                 return issues
+            if values is ValueSignal.EMPTY_COLUMN:
+                issues.append(self._unverified(reference, predicate, source))
+                return issues
             partial = partial or from_search
             transformed = values
             for function in predicate.functions:
@@ -749,6 +775,24 @@ class _Grounder:
             )
             issues.append(self._issue(reference, predicate, candidates, detail, partial))
         return issues
+
+    @staticmethod
+    def _unverified(reference: ColumnReference, predicate: Predicate, source: SourceColumn) -> Issue:
+        literals = list(dict.fromkeys(predicate.string_values))
+        target = f"`{source.qualified_name}`"
+        for function in predicate.functions:
+            target = f"{function}({target})"
+        one = len(literals) == 1
+        return Issue(
+            code=IssueCode.UNVERIFIED_VALUE,
+            message=f"In {_where(reference)}, {target} is compared with {_quote_values(literals)}, but the column "
+            f"has no data to check {'it' if one else 'them'} against (it is empty or holds only NULL), so "
+            f"{'it was' if one else 'they were'} not checked.",
+            severity=Severity.WARNING,
+            identifier=source.qualified_name,
+            location=_location(reference),
+            value_detail=_value_detail(reference, predicate, [source], literals),
+        )
 
     @staticmethod
     def _matches(literal: str, predicate: Predicate, values: list[str], case_insensitive: bool) -> bool:

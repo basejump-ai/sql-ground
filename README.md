@@ -336,6 +336,7 @@ silently.
 | `unknown_value` | error or warning | A literal compared with a column is not among its known values (a warning for an extra value in an `IN` list whose other values match, see below) |
 | `unresolved_column` | warning | A reference could not be traced to a table (for example `VALUES`, `UNNEST`) |
 | `value_lookup_failed` | warning | The value callback raised; that column was not grounded |
+| `unverified_value` | warning | A literal was not checked because its column has no data (the value callback returned `EMPTY_COLUMN`) |
 
 Security issues use `parse_error`, `empty_query`, `multiple_statements`, `not_a_query`, `forbidden_operation`,
 `executable_comment` and `denied_function`.
@@ -384,17 +385,22 @@ findings without reading the message. Every other issue has `value_detail=None`.
 - **Column types.** Columns whose schema type is not a text type are skipped (numbers, dates). Columns with no
   type, or a user-defined type such as a Postgres enum, are checked. Only string literals are checked.
 - **Set operations.** A literal compared with a `UNION` output must match the values of at least one branch.
-- **No known values.** Skipped, never failed.
+- **No known values.** Skipped, never failed. A column the value callback reports as empty (`EMPTY_COLUMN`,
+  below) gives an `unverified_value` warning instead of a check.
 
 ### Supplying values from your database
 
 When the schema lists no values for a column, one of two callbacks supplies them. Values in the schema always
 take precedence. A callback that returns `None` skips the column; one that raises gives a `value_lookup_failed`
-warning and the column is skipped.
+warning and the column is skipped. One that returns `EMPTY_COLUMN` (from `sql_ground`) says the column has no
+data to check against: the table is empty or the column holds only NULL, common in test and sample databases.
+The literals compared with it are then reported as one `unverified_value` **warning** ("the column has no data
+to check it against, so it was not checked"), not as an `unknown_value` error, so `ok` stays True.
 
 - `value_lookup(column)` is called with a `SourceColumn` and returns **all** the column's distinct values. It is
   called at most once per column per check. An empty list means the column has no non-null values, so every
-  literal compared with it is reported.
+  literal compared with it is reported as an `unknown_value`; return `EMPTY_COLUMN` instead to have it reported
+  as not checked.
 
 ```python
 import sqlite3
@@ -443,7 +449,8 @@ With more than `max_listed_values` values the message quotes a sample. For high-
   the database: ...", never "its values are". A literal missing from the list is reported, including in `!=`
   and `NOT IN` (as excluding nothing), which is sound as long as the contract holds: if your query is capped and
   hits the cap, return `None`. An empty list means nothing in the column matches any literal; the message then
-  tells the model to check the value or ask the user.
+  tells the model to check the value or ask the user. When the column has no data at all, return `EMPTY_COLUMN`
+  rather than an empty list.
 
 The two forms are told apart by the parameter they are passed as, never by inspecting the callable, so lambdas,
 `functools.partial` objects, bound methods and `*args` functions are all called the same predictable way.
@@ -461,7 +468,7 @@ psycopg), identifier quoting and `LIMIT` syntax (`TOP` in T-SQL) to your driver 
 import functools
 import sqlite3
 
-from sql_ground import Guardrails, Predicate, Schema, SourceColumn, fuzzy_pattern
+from sql_ground import EMPTY_COLUMN, Guardrails, Predicate, Schema, SourceColumn, ValueSignal, fuzzy_pattern
 
 schema = Schema.from_dict({"tables": {"leads": {"columns": {"id": "integer", "company": "text"}}}})
 
@@ -476,7 +483,9 @@ db.executemany(
 MAX_MATCHES = 200
 
 
-def search_values(cursor: sqlite3.Cursor, column: SourceColumn, predicate: Predicate) -> list[str] | None:
+def search_values(
+    cursor: sqlite3.Cursor, column: SourceColumn, predicate: Predicate
+) -> list[str] | ValueSignal | None:
     # Only query tables and columns from your own schema; the names are spelled as the schema spells them.
     table = schema.table(column.table, schema=column.schema, database=column.database)
     if table is None or table.column(column.column) is None:
@@ -491,7 +500,9 @@ def search_values(cursor: sqlite3.Cursor, column: SourceColumn, predicate: Predi
         return None  # too many to be sure every match is in the list: skip this column
     if not rows:
         # Nothing resembles the literals. A few values still show the model their format.
-        rows = cursor.execute(f"SELECT DISTINCT {name} FROM {source} LIMIT 20").fetchall()
+        rows = cursor.execute(f"SELECT DISTINCT {name} FROM {source} WHERE {name} IS NOT NULL LIMIT 20").fetchall()
+        if not rows:
+            return EMPTY_COLUMN  # no data at all: nothing to check the literals against
     return [row[0] for row in rows]
 
 

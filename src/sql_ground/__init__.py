@@ -28,12 +28,13 @@ from sql_ground.lineage import Predicate, QueryLineage, SourceColumn
 from sql_ground.lineage import analyze as analyze_lineage
 from sql_ground.schema import Column, Schema, Table, load_dbt_schema, load_schema
 from sql_ground.security import check_security, ensure_read_only
-from sql_ground.validate import ValueLookup, ValueSearch, fuzzy_pattern
+from sql_ground.validate import EMPTY_COLUMN, ValueLookup, ValueSearch, ValueSignal, fuzzy_pattern
 from sql_ground.validate import validate as validate_sql
 
 __version__ = "0.1.0"
 
 __all__ = [
+    "EMPTY_COLUMN",
     "AnalysisError",
     "CheckFailedError",
     "CheckResult",
@@ -57,6 +58,7 @@ __all__ = [
     "ValueDetail",
     "ValueLookup",
     "ValueSearch",
+    "ValueSignal",
     "__version__",
     "analyze_lineage",
     "check",
