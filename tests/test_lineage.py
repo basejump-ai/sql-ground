@@ -426,3 +426,108 @@ def test_unknown_table_name_as_qualifier(sales_schema: Schema) -> None:
     assert sources(ref) == ["unknown_t.a"]
     # Only the schema table's name is a spelling target; the unknown table and its qualifier are not.
     assert [(target.name, target.location) for target in lineage.spelling_targets] == [("orders", "FROM")]
+
+
+# LATERAL derived tables: their columns resolve like a derived table's, with correlated references to the FROM
+# items before them.
+
+_LATERAL_QUERY = "(SELECT o.status, o.amount FROM sales.orders o WHERE o.customer_id = c.id AND o.region = 'CA')"
+LATERAL_SHAPES = [
+    pytest.param("duckdb", f"sales.customers c JOIN LATERAL {_LATERAL_QUERY} l ON TRUE", id="duckdb-join"),
+    pytest.param("duckdb", f"sales.customers c, LATERAL {_LATERAL_QUERY} l", id="duckdb-comma"),
+    pytest.param("postgres", f"sales.customers c LEFT JOIN LATERAL {_LATERAL_QUERY} AS l ON TRUE", id="postgres"),
+    pytest.param("postgres", f"sales.customers c CROSS JOIN LATERAL {_LATERAL_QUERY} l", id="postgres-cross"),
+    pytest.param("redshift", f"sales.customers c, LATERAL {_LATERAL_QUERY} l", id="redshift"),
+    pytest.param("snowflake", f"sales.customers c, LATERAL {_LATERAL_QUERY} l", id="snowflake"),
+    pytest.param("mysql", f"sales.customers c JOIN LATERAL {_LATERAL_QUERY} AS l ON TRUE", id="mysql"),
+    pytest.param("athena", f"sales.customers c CROSS JOIN LATERAL {_LATERAL_QUERY} l", id="athena"),
+    pytest.param("tsql", f"sales.customers c CROSS APPLY {_LATERAL_QUERY} l", id="tsql-cross-apply"),
+    pytest.param("tsql", f"sales.customers c OUTER APPLY {_LATERAL_QUERY} l", id="tsql-outer-apply"),
+]
+
+
+@pytest.mark.parametrize(("dialect", "from_"), LATERAL_SHAPES)
+def test_lateral_columns_are_traced(dialect: str, from_: str, sales_schema: Schema) -> None:
+    lineage = analyze(f"SELECT c.name, l.status, status FROM {from_} WHERE l.status = 'open'", dialect, sales_schema)
+    assert all(ref.resolved for ref in lineage.columns), [r for r in lineage.columns if not r.resolved]
+    by_sql = {(ref.sql, ref.usage): sources(ref) for ref in lineage.columns}
+    assert by_sql[("l.status", Usage.PROJECTION)] == ["sales.orders.status"]
+    assert by_sql[("status", Usage.PROJECTION)] == ["sales.orders.status"]
+    assert by_sql[("l.status", Usage.WHERE)] == ["sales.orders.status"]
+    # The correlated reference inside the lateral resolves to the FROM item before it.
+    assert by_sql[("c.id", Usage.WHERE)] == ["sales.customers.id"]
+
+
+@pytest.mark.parametrize(("dialect", "from_"), LATERAL_SHAPES)
+def test_lateral_columns_are_checked(dialect: str, from_: str, sales_schema: Schema) -> None:
+    assert check(f"SELECT c.name, l.status FROM {from_} WHERE l.status = 'open'", dialect, sales_schema).issues == []
+    result = check(f"SELECT c.name, l.status, l.nope FROM {from_} WHERE l.status = 'opn'", dialect, sales_schema)
+    assert sorted(issue.code for issue in result.issues) == [IssueCode.UNKNOWN_COLUMN, IssueCode.UNKNOWN_VALUE]
+    [value] = [issue for issue in result.issues if issue.code is IssueCode.UNKNOWN_VALUE]
+    assert value.identifier == "sales.orders.status" and value.location == "WHERE"
+    # A literal inside the lateral is still checked.
+    unknown_region = from_.replace("'CA'", "'XX'")
+    inner = check(f"SELECT l.status FROM {unknown_region}", dialect, sales_schema)
+    assert [(issue.code, issue.identifier) for issue in inner.issues] == [
+        (IssueCode.UNKNOWN_VALUE, "sales.orders.region")
+    ]
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "duckdb", "snowflake"])
+def test_lateral_column_through_an_enclosing_query(dialect: str, sales_schema: Schema) -> None:
+    sql = (
+        f"WITH latest AS (SELECT c.id, l.status FROM sales.customers c, LATERAL {_LATERAL_QUERY} l) "
+        "SELECT x.status FROM (SELECT status FROM latest) x WHERE x.status = 'opn'"
+    )
+    lineage = analyze(sql, dialect, sales_schema)
+    [ref] = [ref for ref in lineage.filters() if ref.sql == "x.status"]
+    assert ref.resolved and sources(ref) == ["sales.orders.status"]
+    assert check(sql, dialect, sales_schema).codes() == [IssueCode.UNKNOWN_VALUE]
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "duckdb"])
+def test_lateral_aggregate_is_not_an_error(dialect: str, sales_schema: Schema) -> None:
+    sql = (
+        "SELECT c.id, l.n, l.top_status FROM sales.customers c "
+        "LEFT JOIN LATERAL (SELECT COUNT(*) AS n, MAX(o.status) AS top_status FROM sales.orders o "
+        "WHERE o.customer_id = c.id) l ON TRUE WHERE l.top_status = 'opn'"
+    )
+    result = check(sql, dialect, sales_schema)
+    # COUNT(*) reads no column, so it is not traced; MAX passes the values through, so the literal is checked.
+    assert sorted(result.codes()) == [IssueCode.UNKNOWN_VALUE, IssueCode.UNRESOLVED_COLUMN]
+
+
+def test_lateral_with_a_column_list_is_untraceable(sales_schema: Schema) -> None:
+    # qualify does not apply a lateral's column list, so its columns are not guessed.
+    sql = f"SELECT l.s FROM sales.customers c, LATERAL {_LATERAL_QUERY} AS l(s, a) WHERE l.s = 'opn'"
+    lineage = analyze(sql, "postgres", sales_schema)
+    assert {(ref.unresolved, ref.sources) for ref in lineage.columns if ref.sql == "l.s"} == {("untraceable", ())}
+    assert check(sql, "postgres", sales_schema).ok
+
+
+def test_lateral_columns_are_auto_quoted() -> None:
+    schema = Schema.from_dict({"tables": {"Orders": {"columns": {"OrderID": "integer", "CustomerID": "integer"}}}})
+    sql = (
+        "SELECT o.CustomerID, l.OrderID FROM Orders AS o, LATERAL (SELECT o2.OrderID FROM Orders o2 "
+        "WHERE o2.CustomerID = o.CustomerID) l WHERE l.OrderID > 1"
+    )
+    assert check(sql, "postgres", schema).corrected_sql == (
+        'SELECT o."CustomerID", l."OrderID" FROM "Orders" AS o, LATERAL (SELECT o2."OrderID" FROM "Orders" o2 '
+        'WHERE o2."CustomerID" = o."CustomerID") l WHERE l."OrderID" > 1'
+    )
+
+
+@pytest.mark.parametrize(
+    ("sql", "dialect", "ref_sql"),
+    [
+        (
+            "SELECT f.value FROM sales.orders o, LATERAL FLATTEN(input => o.status) f WHERE f.value = 'x'",
+            "snowflake",
+            "f.value",
+        ),
+        ("SELECT u FROM sales.orders o, UNNEST(o.status) u WHERE u = 'x'", "bigquery", "u"),
+    ],
+)
+def test_flatten_and_unnest_are_unchanged(sql: str, dialect: str, ref_sql: str, sales_schema: Schema) -> None:
+    [ref] = [ref for ref in analyze(sql, dialect, sales_schema).filters() if ref.sql == ref_sql]
+    assert sources(ref) == ["sales.orders.status"]

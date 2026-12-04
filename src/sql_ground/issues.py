@@ -44,6 +44,49 @@ class IssueCode(str, Enum):
     UNKNOWN_VALUE = "unknown_value"
     UNRESOLVED_COLUMN = "unresolved_column"
     VALUE_LOOKUP_FAILED = "value_lookup_failed"
+    UNVERIFIED_VALUE = "unverified_value"
+
+
+class ValueContext(str, Enum):
+    """What a comparison with a literal decides, for :attr:`ValueDetail.context`."""
+
+    FILTER = "filter"
+    """Which rows a WHERE, JOIN ... ON, HAVING or QUALIFY condition keeps."""
+    CASE = "case"
+    """Which branch of a ``CASE WHEN`` (or ``IF``, ``IFF``, ``IIF``) is taken, in any clause."""
+    EXPRESSION = "expression"
+    """A value elsewhere, for example ``SELECT status = 'open' AS is_open``."""
+
+
+@dataclass(frozen=True)
+class ValueDetail:
+    """The comparison behind an ``unknown_value`` or ``unverified_value`` issue, in fields rather than prose.
+
+    Attributes:
+        columns: The physical columns the literals were checked against, qualified (several for a ``UNION``).
+        operator: The comparison operator as :class:`~sql_ground.lineage.Predicate` names it: ``=``, ``!=``,
+            ``IN``, ``LIKE``, ``ILIKE``, ``IS NOT DISTINCT FROM`` or ``IS DISTINCT FROM``.
+        negated: The comparison excludes the rows that match: ``!=``, ``<>``, ``NOT IN``, ``NOT LIKE``,
+            ``IS DISTINCT FROM``. A missing literal then excludes nothing.
+        context: Whether the comparison filters rows, picks a ``CASE`` branch or is some other expression.
+        literals: The comparison's distinct string literals, in order.
+        missing: The literals that match no known value (empty for ``unverified_value``).
+        found: The literals that do match a known value (empty for ``unverified_value``).
+    """
+
+    columns: tuple[str, ...]
+    operator: str
+    negated: bool
+    context: ValueContext
+    literals: tuple[str, ...]
+    missing: tuple[str, ...] = ()
+    found: tuple[str, ...] = ()
+
+    @property
+    def partial_in_list(self) -> bool:
+        """True for an ``IN`` list (not ``NOT IN``) of which some literals match and others do not: it still
+        matches rows."""
+        return self.operator == "IN" and not self.negated and bool(self.found) and bool(self.missing)
 
 
 @dataclass(frozen=True)
@@ -57,6 +100,8 @@ class Issue:
         identifier: The table, column or function concerned, for example ``sales.orders.region``.
         location: Where in the query it occurs, for example ``WHERE`` or ``FROM``.
         suggestions: Close matches the query may have meant, best first.
+        value_detail: For ``unknown_value`` and ``unverified_value``, the comparison in structured form; None
+            for every other code.
     """
 
     code: IssueCode
@@ -65,6 +110,7 @@ class Issue:
     identifier: str | None = None
     location: str | None = None
     suggestions: tuple[str, ...] = ()
+    value_detail: ValueDetail | None = None
 
 
 @dataclass(frozen=True)

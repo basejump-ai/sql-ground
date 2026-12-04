@@ -229,7 +229,7 @@ for ref in lineage.filters():
 
 ```text
 r where ['sales.orders.region']
-Predicate(operator='IN', values=('calif', 'texas'), negated=False, functions=('LOWER',), casts=(), sql="LOWER(r) IN ('calif', 'texas')", has_subquery=False)
+Predicate(operator='IN', values=('calif', 'texas'), negated=False, functions=('LOWER',), casts=(), sql="LOWER(r) IN ('calif', 'texas')", has_subquery=False, in_case=False)
 ```
 
 `analyze(sql, dialect, schema=None)` returns a `QueryLineage` with:
@@ -238,7 +238,8 @@ Predicate(operator='IN', values=('calif', 'texas'), negated=False, functions=('L
   `where`, `having`, `join`, `group_by`, `order_by`, `qualify`, `other`), `sources` (`SourceColumn`s with
   `database`, `schema`, `table`, `column` and `direct`), `predicate`, and `unresolved` (`None`, `"ambiguous"`,
   `"not_found"` or `"untraceable"`).
-- `tables`: the physical tables named (CTE names excluded), with alias and schema matches.
+- `tables`: the physical tables named (CTE names, table functions and DuckDB file reads excluded), with alias
+  and schema matches.
 - `stars`: `*` projections that could not be expanded.
 - `filters()`: references compared in `WHERE`, `HAVING`, `JOIN ... ON` or `QUALIFY`; `source_columns()`: every
   distinct physical column read.
@@ -252,7 +253,9 @@ original text.
 How it works: identifiers are case-folded (keeping their original spelling), tables are matched to the schema,
 and sqlglot's own optimizer does the structural work: `qualify` qualifies columns, expands alias references
 and, with a schema, expands `*`; `optimizer.scope` builds the scopes; `sqlglot.lineage` traces references into
-CTEs, subqueries and set operations. The library adds what sqlglot does not do: resolving unqualified columns
+CTEs, subqueries and set operations. A `LATERAL (SELECT ...)` (T-SQL `CROSS APPLY` / `OUTER APPLY`) is resolved
+like a derived table, its correlated references reaching the `FROM` items before it; `LATERAL FLATTEN` and
+`UNNEST` are left to sqlglot. The library adds what sqlglot does not do: resolving unqualified columns
 that `qualify` leaves alone (to the only source in scope, or by schema lookup, which also detects ambiguity),
 the `direct` flag, and predicate and literal extraction. Without a schema, a `*` over a single table is still
 traced by name; a `*` over a join is not.
@@ -330,21 +333,48 @@ silently.
 | `unknown_column` / `ambiguous_column` | error | No source, or several sources, have the column |
 | `identifier_case` | error | A case-sensitive identifier is spelled so the database would not find it (with auto-quoting on, only when the rewrite was refused) |
 | `select_star` | error | A select list uses `*` (only with `reject_star=True`) |
-| `unknown_value` | error | A literal compared with a column is not among its known values |
+| `unknown_value` | error or warning | A literal compared with a column is not among its known values (a warning for an extra value in an `IN` list whose other values match, see below) |
 | `unresolved_column` | warning | A reference could not be traced to a table (for example `VALUES`, `UNNEST`) |
 | `value_lookup_failed` | warning | The value callback raised; that column was not grounded |
+| `unverified_value` | warning | A literal was not checked because its column has no data (the value callback returned `EMPTY_COLUMN`) |
 
 Security issues use `parse_error`, `empty_query`, `multiple_statements`, `not_a_query`, `forbidden_operation`,
 `executable_comment` and `denied_function`.
+
+An `unknown_table` lists up to three `suggestions`, best first: a table with the same name in another schema or
+database (`main.country_codes` for `staging.country_codes`), then tables with a close name in the schema the query
+named, then close qualified names (or, when there are none, close names in any schema).
+
+A value finding also carries `value_detail`, a `ValueDetail` with the comparison in fields, so a caller can sort
+findings without reading the message. Every other issue has `value_detail=None`.
+
+| Field | Meaning |
+| --- | --- |
+| `columns` | The physical columns checked, qualified (several for a `UNION`) |
+| `operator` | `=`, `!=`, `IN`, `LIKE`, `ILIKE`, `IS NOT DISTINCT FROM` or `IS DISTINCT FROM` (`<>` is `!=`, `NOT IN` is `IN`) |
+| `negated` | The comparison excludes the rows that match: `!=`, `<>`, `NOT IN`, `NOT LIKE`, `IS DISTINCT FROM` |
+| `context` | `ValueContext.FILTER` (a `WHERE`, `JOIN ... ON`, `HAVING` or `QUALIFY` condition), `ValueContext.CASE` (the condition of a `CASE WHEN`, `IF`, `IFF` or `IIF`, in any clause) or `ValueContext.EXPRESSION` (anything else, such as `SELECT status = 'open'`) |
+| `literals` | The comparison's distinct string literals |
+| `missing` / `found` | The literals that match no known value, and those that do |
+
+`partial_in_list` is True for an `IN` list (not `NOT IN`) that has both.
 
 ### How value grounding decides
 
 - **Which comparisons.** `=`, `!=`/`<>`, `IN` and `NOT IN` need an exact match. `LIKE` and `ILIKE` patterns
   must match at least one known value (`%`, `_`, backslash escapes). Range comparisons, `BETWEEN`, `IS`,
   `SIMILAR TO`, regular expressions, `= ANY(ARRAY[...])`, `LIKE ANY` and row-value `IN` are not checked.
-  Literals in a `CASE WHEN` condition are checked like any other comparison.
-- **Negation.** A value that does not exist in `!=` or `NOT IN` is reported too, as a condition that excludes
-  nothing. With `value_search` this relies on the callback's contract below.
+  Literals in a `CASE WHEN` condition are checked like any other comparison; the message then says the `CASE`
+  condition is never true, rather than that the query returns no rows.
+- **Negation.** A value that does not exist in `!=`, `NOT IN` or `NOT LIKE` is reported too, as a condition that
+  excludes nothing. With `value_search` this relies on the callback's contract below.
+- **`IN` lists that partly match.** When some literals of an `IN` list occur and others do not, as in
+  `kind IN ('sale', 'capture', 'refund')` on a column holding `sale` and `capture`, the query still returns rows.
+  The absent literals are reported as a **warning** (so `ok` stays True and `feedback(include_warnings=False)`
+  leaves them out) whose message says the other listed values match: listing a value for data that may appear
+  later is common in correct queries. It stays an **error** when an absent literal has a close match the list
+  does not already hold (`status IN ('open', 'shiped')` suggests `'shipped'`), since that looks like a
+  misspelling, and when none of the listed values occur. `NOT IN` lists are unchanged.
 - **Case-insensitive comparisons.** `LOWER`, `UPPER`, `TRIM`, `LTRIM` and `RTRIM` around the column are applied
   to the known values first, so `LOWER(status) = 'Open'` is reported (it can never match) with the suggestion
   `'open'`. `ILIKE` ignores case. In `mysql` and `tsql`, whose default collations are case-insensitive, all
@@ -355,17 +385,22 @@ Security issues use `parse_error`, `empty_query`, `multiple_statements`, `not_a_
 - **Column types.** Columns whose schema type is not a text type are skipped (numbers, dates). Columns with no
   type, or a user-defined type such as a Postgres enum, are checked. Only string literals are checked.
 - **Set operations.** A literal compared with a `UNION` output must match the values of at least one branch.
-- **No known values.** Skipped, never failed.
+- **No known values.** Skipped, never failed. A column the value callback reports as empty (`EMPTY_COLUMN`,
+  below) gives an `unverified_value` warning instead of a check.
 
 ### Supplying values from your database
 
 When the schema lists no values for a column, one of two callbacks supplies them. Values in the schema always
 take precedence. A callback that returns `None` skips the column; one that raises gives a `value_lookup_failed`
-warning and the column is skipped.
+warning and the column is skipped. One that returns `EMPTY_COLUMN` (from `sql_ground`) says the column has no
+data to check against: the table is empty or the column holds only NULL, common in test and sample databases.
+The literals compared with it are then reported as one `unverified_value` **warning** ("the column has no data
+to check it against, so it was not checked"), not as an `unknown_value` error, so `ok` stays True.
 
 - `value_lookup(column)` is called with a `SourceColumn` and returns **all** the column's distinct values. It is
   called at most once per column per check. An empty list means the column has no non-null values, so every
-  literal compared with it is reported.
+  literal compared with it is reported as an `unknown_value`; return `EMPTY_COLUMN` instead to have it reported
+  as not checked.
 
 ```python
 import sqlite3
@@ -404,7 +439,7 @@ With more than `max_listed_values` values the message quotes a sample. For high-
 `value_search` instead.
 
 - `value_search(column, predicate)` is also given the `Predicate`: `operator`, `values` (the literals),
-  `negated`, `functions` (such as `("LOWER",)`) and `casts`. It returns **the column's values that could equal
+  `negated` (wrapped in `NOT`: `NOT IN`, `NOT LIKE`), `functions` (such as `("LOWER",)`), `casts` and `in_case`. It returns **the column's values that could equal
   or match any of the literals**, and may return more (similar values, a sample). That lets you run a narrowing
   query instead of fetching every value. Return raw stored values: the predicate's `LOWER`, `UPPER` and `TRIM`
   are applied to them here. It is called at most once per column and predicate per check (results depend on the
@@ -414,7 +449,8 @@ With more than `max_listed_values` values the message quotes a sample. For high-
   the database: ...", never "its values are". A literal missing from the list is reported, including in `!=`
   and `NOT IN` (as excluding nothing), which is sound as long as the contract holds: if your query is capped and
   hits the cap, return `None`. An empty list means nothing in the column matches any literal; the message then
-  tells the model to check the value or ask the user.
+  tells the model to check the value or ask the user. When the column has no data at all, return `EMPTY_COLUMN`
+  rather than an empty list.
 
 The two forms are told apart by the parameter they are passed as, never by inspecting the callable, so lambdas,
 `functools.partial` objects, bound methods and `*args` functions are all called the same predictable way.
@@ -432,7 +468,7 @@ psycopg), identifier quoting and `LIMIT` syntax (`TOP` in T-SQL) to your driver 
 import functools
 import sqlite3
 
-from sql_ground import Guardrails, Predicate, Schema, SourceColumn, fuzzy_pattern
+from sql_ground import EMPTY_COLUMN, Guardrails, Predicate, Schema, SourceColumn, ValueSignal, fuzzy_pattern
 
 schema = Schema.from_dict({"tables": {"leads": {"columns": {"id": "integer", "company": "text"}}}})
 
@@ -447,7 +483,9 @@ db.executemany(
 MAX_MATCHES = 200
 
 
-def search_values(cursor: sqlite3.Cursor, column: SourceColumn, predicate: Predicate) -> list[str] | None:
+def search_values(
+    cursor: sqlite3.Cursor, column: SourceColumn, predicate: Predicate
+) -> list[str] | ValueSignal | None:
     # Only query tables and columns from your own schema; the names are spelled as the schema spells them.
     table = schema.table(column.table, schema=column.schema, database=column.database)
     if table is None or table.column(column.column) is None:
@@ -462,7 +500,9 @@ def search_values(cursor: sqlite3.Cursor, column: SourceColumn, predicate: Predi
         return None  # too many to be sure every match is in the list: skip this column
     if not rows:
         # Nothing resembles the literals. A few values still show the model their format.
-        rows = cursor.execute(f"SELECT DISTINCT {name} FROM {source} LIMIT 20").fetchall()
+        rows = cursor.execute(f"SELECT DISTINCT {name} FROM {source} WHERE {name} IS NOT NULL LIMIT 20").fetchall()
+        if not rows:
+            return EMPTY_COLUMN  # no data at all: nothing to check the literals against
     return [row[0] for row in rows]
 
 
@@ -807,6 +847,12 @@ Any sqlglot dialect name is accepted. The test suite runs every module on `athen
 dialect rule to know: BigQuery requires `UNION ALL` or `UNION DISTINCT`, and sqlglot rejects a bare `UNION`
 there, so such a query fails both the security check and analysis.
 
+In `duckdb`, a one-part name in `FROM` that is not a schema table and ends in a data-file extension DuckDB reads
+(`.csv`, `.tsv`, `.parquet`, `.json`, `.jsonl`, `.ndjson`, `.xlsx`, `.avro`, `.arrow`, optionally `.gz` or
+`.zst`) is a file read, as in `FROM 'data/games.csv'` or `FROM "events.parquet"`, not an unknown table. Like
+`read_csv(...)` and other table functions, its columns cannot be known, so they are reported as
+`unresolved_column` warnings rather than checked. Any other unknown name is still an `unknown_table` error.
+
 ## Limits
 
 Read these before relying on the library for safety.
@@ -827,7 +873,8 @@ Read these before relying on the library for safety.
   test suite only pins what sqlglot does.)
 - **Lineage gaps.** These are reported as `untraceable` (a warning in validation), never guessed:
   a `*` over a join when no schema is given; recursive CTEs (only partly traced); `VALUES`, `UNNEST` and table
-  functions; `PIVOT` output columns. Paths into semi-structured columns (`payload:city`) are attributed to the
+  functions; DuckDB file reads; `PIVOT` output columns; a `LATERAL` subquery's column list (`AS l(a, b)`), and a
+  lateral column that is a column of a `FROM` item before it (`LATERAL (SELECT c.tier ...)`). Paths into semi-structured columns (`payload:city`) are attributed to the
   top-level column and not grounded.
 - **Grounding gaps.** Not checked: numeric literals, functions other than `LOWER`/`UPPER`/`TRIM`, expression
   aliases, `USING` join columns (sqlglot rewrites them as `COALESCE`), `= ANY(ARRAY[...])`, `LIKE ANY`,
