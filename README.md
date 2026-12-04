@@ -238,7 +238,8 @@ Predicate(operator='IN', values=('calif', 'texas'), negated=False, functions=('L
   `where`, `having`, `join`, `group_by`, `order_by`, `qualify`, `other`), `sources` (`SourceColumn`s with
   `database`, `schema`, `table`, `column` and `direct`), `predicate`, and `unresolved` (`None`, `"ambiguous"`,
   `"not_found"` or `"untraceable"`).
-- `tables`: the physical tables named (CTE names excluded), with alias and schema matches.
+- `tables`: the physical tables named (CTE names, table functions and DuckDB file reads excluded), with alias
+  and schema matches.
 - `stars`: `*` projections that could not be expanded.
 - `filters()`: references compared in `WHERE`, `HAVING`, `JOIN ... ON` or `QUALIFY`; `source_columns()`: every
   distinct physical column read.
@@ -829,6 +830,12 @@ Any sqlglot dialect name is accepted. The test suite runs every module on `athen
 dialect rule to know: BigQuery requires `UNION ALL` or `UNION DISTINCT`, and sqlglot rejects a bare `UNION`
 there, so such a query fails both the security check and analysis.
 
+In `duckdb`, a one-part name in `FROM` that is not a schema table and ends in a data-file extension DuckDB reads
+(`.csv`, `.tsv`, `.parquet`, `.json`, `.jsonl`, `.ndjson`, `.xlsx`, `.avro`, `.arrow`, optionally `.gz` or
+`.zst`) is a file read, as in `FROM 'data/games.csv'` or `FROM "events.parquet"`, not an unknown table. Like
+`read_csv(...)` and other table functions, its columns cannot be known, so they are reported as
+`unresolved_column` warnings rather than checked. Any other unknown name is still an `unknown_table` error.
+
 ## Limits
 
 Read these before relying on the library for safety.
@@ -849,7 +856,7 @@ Read these before relying on the library for safety.
   test suite only pins what sqlglot does.)
 - **Lineage gaps.** These are reported as `untraceable` (a warning in validation), never guessed:
   a `*` over a join when no schema is given; recursive CTEs (only partly traced); `VALUES`, `UNNEST` and table
-  functions; `PIVOT` output columns. Paths into semi-structured columns (`payload:city`) are attributed to the
+  functions; DuckDB file reads; `PIVOT` output columns. Paths into semi-structured columns (`payload:city`) are attributed to the
   top-level column and not grounded.
 - **Grounding gaps.** Not checked: numeric literals, functions other than `LOWER`/`UPPER`/`TRIM`, expression
   aliases, `USING` join columns (sqlglot rewrites them as `COALESCE`), `= ANY(ARRAY[...])`, `LIKE ANY`,

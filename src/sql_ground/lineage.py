@@ -15,6 +15,7 @@ in scope, or by looking the name up in the schema, which also detects ambiguity.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, cast
@@ -191,7 +192,7 @@ class Predicate:
 
 @dataclass(frozen=True)
 class TableReference:
-    """A physical table named in the query (CTE names and table functions are not included).
+    """A physical table named in the query (CTE names, table functions and DuckDB file reads are not included).
 
     Attributes:
         name, schema, database: The name as written in the query.
@@ -420,6 +421,8 @@ def _collect_tables(tree: exp.Expr, schema: Schema | None, dialect: str) -> list
         alias = _original_name(alias_node.this) if isinstance(alias_node, exp.TableAlias) else None
         original = _original(node.this)
         matches = tuple(schema.find_tables(name, schema=db, database=catalog)) if schema is not None else ()
+        if not matches and _is_file_read(name, db, catalog, dialect):
+            continue  # a file read, like read_csv(...): not a table, and its columns are unknown
         reference = TableReference(
             name=name,
             schema=db,
@@ -438,6 +441,18 @@ def _collect_tables(tree: exp.Expr, schema: Schema | None, dialect: str) -> list
             node.set("db", exp.to_identifier(_schema_key(table), quoted=True))
             node.this.set("this", table.name.casefold())
     return tables
+
+
+# DuckDB reads a file named in FROM, quoted or as a string literal, when no table has that name and the name ends
+# in a data-file extension it can read (a replacement scan): FROM 'data/games.csv', FROM "events.parquet",
+# FROM 's3://bucket/*.parquet'.
+_FILE_READ_DIALECTS = frozenset({"duckdb"})
+_FILE_EXTENSION = re.compile(r"\.(csv|tsv|parquet|json|jsonl|ndjson|xlsx|avro|arrow)(\.(gz|zst))?$", re.IGNORECASE)
+
+
+def _is_file_read(name: str, db: str | None, catalog: str | None, dialect: str) -> bool:
+    """True when a one-part table name is a file the dialect reads directly."""
+    return dialect in _FILE_READ_DIALECTS and not db and not catalog and bool(_FILE_EXTENSION.search(name))
 
 
 # Scope helpers
