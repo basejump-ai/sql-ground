@@ -483,6 +483,48 @@ def _alias_names(scope: Scope) -> set[str]:
     return names
 
 
+# Dialects in which a SELECT-list alias, including a column's implicit one, overrides a FROM column of the same
+# name anywhere in ORDER BY, GROUP BY and HAVING (outside aggregate arguments), not only as a whole ORDER BY key.
+_ALIAS_FIRST_DIALECTS = frozenset({"bigquery"})
+
+
+def _output_projection(column: exp.Column, scope: Scope, usage: Usage, dialect: str) -> exp.Expr | None:
+    """The projection an unqualified column names when it refers to an output column of its own query rather
+    than to an input column, else None.
+
+    In every dialect, an ORDER BY key that is just a name (or a position, which qualify rewrites to the output
+    name) means the output column of that name first, as in standard SQL. An ORDER BY expression, GROUP BY and
+    HAVING read input columns first, except in ``_ALIAS_FIRST_DIALECTS``. A name shared by several different
+    projections is left to the input-column lookup, which still reports it when it is ambiguous there.
+    """
+    expression = scope.expression
+    if column.table or not isinstance(expression, (exp.Select, exp.SetOperation)):
+        return None
+    order = expression.args.get("order")
+    is_sort_key = isinstance(column.parent, exp.Ordered) and order is not None and column.parent.parent is order
+    alias_first = (
+        dialect in _ALIAS_FIRST_DIALECTS
+        and isinstance(expression, exp.Select)
+        and usage in (Usage.ORDER_BY, Usage.GROUP_BY, Usage.HAVING)
+        and not _in_aggregate(column, expression)
+    )
+    if not (is_sort_key and usage is Usage.ORDER_BY) and not alias_first:
+        return None
+    matches = [select for select in expression.selects if select.alias_or_name == column.name]
+    if not matches or any(match != matches[0] for match in matches[1:]):
+        return None
+    return matches[0]
+
+
+def _in_aggregate(column: exp.Column, query: exp.Expr) -> bool:
+    parent = column.parent
+    while parent is not None and parent is not query:
+        if isinstance(parent, exp.AggFunc):
+            return True
+        parent = parent.parent
+    return False
+
+
 def _scope_has_unexpanded_star(scope: Scope) -> bool:
     """True when the scope's output columns are not all known: an unexpanded ``*``, or a source that is not a
     query (VALUES, UNNEST, table functions)."""
@@ -1029,6 +1071,19 @@ def _analyze(sql: str, dialect: str, schema: Schema | None, statement: exp.Expr)
 
 def _reference(column: exp.Column, scope: Scope, context: _Context) -> ColumnReference | None:
     usage = _usage(column, scope)
+    projection = _output_projection(column, scope, usage, context.dialect)
+    if projection is not None:
+        inner = projection.this if isinstance(projection, exp.Alias) else projection
+        if not (
+            isinstance(scope.expression, exp.Select)
+            and isinstance(inner, exp.Column)
+            and inner.name == column.name
+            and inner.args.get("table") is not None
+            and _original(column.this) is not None
+        ):
+            return None  # an output column defined by an expression, a set operation or a position
+        # The output column is a plain column: resolve the name as that column, so its case is still checked.
+        column.set("table", inner.args["table"].copy())
     refers_to_alias = (
         not column.table
         and usage in (Usage.ORDER_BY, Usage.GROUP_BY, Usage.HAVING, Usage.QUALIFY)
