@@ -21,7 +21,10 @@ Value grounding rules:
 * Known values come from the schema (``Column.values``) or, if the schema has none, from a callback:
   ``value_lookup(column)`` returns all of the column's values; ``value_search(column, predicate)`` returns the
   values that could match the predicate's literals (and may return more). A column with no known values is
-  skipped. A callback that raises gives a ``value_lookup_failed`` warning and the column is skipped.
+  skipped. A callback that raises gives a ``value_lookup_failed`` warning and the column is skipped. A callback
+  that returns :data:`EMPTY_COLUMN` (the column holds no non-null value) gives an ``unverified_value`` warning.
+* In an ``IN`` list some of whose literals match, the absent literals are a warning, not an error, unless one
+  has a close match the list does not hold.
 * ``=``, ``!=``, ``IN`` and ``NOT IN`` need an exact match. ``LIKE`` and ``ILIKE`` patterns must match at least
   one known value (``%`` and ``_`` wildcards; ``\\`` escapes them). ``SIMILAR TO``, regular expressions, range
   comparisons, ``BETWEEN`` and ``IS`` are not checked.
@@ -44,6 +47,7 @@ import logging
 import re
 import string
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from enum import Enum
 from typing import Any
 
 from sqlglot import errors as sqlglot_errors
@@ -51,22 +55,26 @@ from sqlglot import exp
 
 from sql_ground._dialects import CASE_INSENSITIVE_COLLATION_DIALECTS, get_dialect, quote, resolved_spelling
 from sql_ground.errors import AnalysisError
-from sql_ground.issues import CheckResult, Issue, IssueCode, Severity
+from sql_ground.issues import CheckResult, Issue, IssueCode, Severity, ValueContext, ValueDetail
 from sql_ground.lineage import (
+    PREDICATE_USAGES,
     ColumnReference,
     Predicate,
     QueryLineage,
     SourceColumn,
+    TableReference,
     Usage,
     _parse_query,
     analyze,
 )
 from sql_ground.quoting import BLOCKING_CODES, quote_identifiers
-from sql_ground.schema import Column, Schema
+from sql_ground.schema import Column, Schema, Table
 
 __all__ = [
+    "EMPTY_COLUMN",
     "ValueLookup",
     "ValueSearch",
+    "ValueSignal",
     "fuzzy_pattern",
     "query_length_issues",
     "star_issues",
@@ -77,13 +85,27 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-ValueLookup = Callable[[SourceColumn], Iterable[Any] | None]
-"""Called with a physical column; returns all of its distinct values, or None if they are unknown."""
 
-ValueSearch = Callable[[SourceColumn, Predicate], Iterable[Any] | None]
+class ValueSignal(Enum):
+    """What a value callback can return instead of values."""
+
+    EMPTY_COLUMN = "empty_column"
+    """The column has no data to check against: the table is empty or the column holds only NULL."""
+
+
+EMPTY_COLUMN = ValueSignal.EMPTY_COLUMN
+"""Return this from ``value_lookup`` or ``value_search`` when the column holds no non-null value at all. The
+literals compared with it are then reported as one ``unverified_value`` warning, not as ``unknown_value``."""
+
+ValueLookup = Callable[[SourceColumn], Iterable[Any] | ValueSignal | None]
+"""Called with a physical column; returns all of its distinct values, :data:`EMPTY_COLUMN` when it has none, or
+None if they are unknown."""
+
+ValueSearch = Callable[[SourceColumn, Predicate], Iterable[Any] | ValueSignal | None]
 """Called with a physical column and the predicate comparing it with literals; returns the column's values
-that could equal or match any of the predicate's string literals (more are allowed), or None if unknown.
-Return the column's raw values: the predicate's ``LOWER``/``UPPER``/``TRIM`` are applied to them here."""
+that could equal or match any of the predicate's string literals (more are allowed), :data:`EMPTY_COLUMN` when
+the column holds no non-null value at all, or None if unknown. Return the column's raw values: the predicate's
+``LOWER``/``UPPER``/``TRIM`` are applied to them here."""
 
 _EXACT_OPERATORS = frozenset({"=", "!=", "IN", "IS NOT DISTINCT FROM", "IS DISTINCT FROM"})
 _PATTERN_OPERATORS = frozenset({"LIKE", "ILIKE"})
@@ -283,16 +305,38 @@ def _did_you_mean(suggestions: Sequence[str]) -> str:
     return " Did you mean " + " or ".join(f"`{s}`" for s in suggestions) + "?"
 
 
+def _tables_named(names: Iterable[str], tables: Sequence[Table]) -> list[str]:
+    """The qualified names of ``tables`` whose name is one of ``names``, in the order of ``names``."""
+    return [table.qualified_name for name in names for table in tables if table.name.casefold() == name.casefold()]
+
+
+def _table_suggestions(ref: TableReference, schema: Schema, n: int = 3) -> tuple[str, ...]:
+    """The schema tables an unknown table reference most plausibly meant, best first: a table of the same name in
+    another schema or database, then tables with a close name in the schema the reference names, then close
+    qualified names (or, when there are none, close names in any schema)."""
+    tables = list(schema.tables)
+    ranked = _tables_named([ref.name], tables)
+    if ref.schema:
+        same_schema = [
+            table
+            for table in tables
+            if (table.schema or "").casefold() == ref.schema.casefold()
+            and (not ref.database or (table.database or "").casefold() == ref.database.casefold())
+        ]
+        ranked += _tables_named(_suggest_names(ref.name, [table.name for table in same_schema], n), same_schema)
+    close = list(_suggest_names(ref.qualified_name, [table.qualified_name for table in tables], n))
+    if not close:
+        close = _tables_named(_suggest_names(ref.name, [table.name for table in tables], n), tables)
+    ranked += close
+    return tuple(dict.fromkeys(ranked))[:n]
+
+
 def _table_issues(lineage: QueryLineage, schema: Schema, dialect: Any) -> list[Issue]:
     issues = []
     dialect_name = lineage.dialect
-    qualified = [table.qualified_name for table in schema.tables]
     for ref in lineage.tables:
         if not ref.matches:
-            suggestions = _suggest_names(ref.qualified_name, qualified)
-            if not suggestions:
-                close_names = {name.casefold() for name in _suggest_names(ref.name, [t.name for t in schema.tables])}
-                suggestions = tuple(t.qualified_name for t in schema.tables if t.name.casefold() in close_names)[:3]
+            suggestions = _table_suggestions(ref, schema)
             issues.append(
                 Issue(
                     code=IssueCode.UNKNOWN_TABLE,
@@ -627,14 +671,14 @@ class _Grounder:
         self.value_lookup = value_lookup
         self.value_search = value_search
         self.max_listed_values = max_listed_values
-        self.cache: dict[_ValueKey, list[str] | None] = {}
+        self.cache: dict[_ValueKey, list[str] | ValueSignal | None] = {}
         self.failed: set[str] = set()
 
     def _schema_column(self, source: SourceColumn) -> Column | None:
         table = self.schema.table(source.table, schema=source.schema, database=source.database)
         return table.column(source.column) if table is not None else None
 
-    def _fetch(self, source: SourceColumn, predicate: Predicate) -> Iterable[Any] | None:
+    def _fetch(self, source: SourceColumn, predicate: Predicate) -> Iterable[Any] | ValueSignal | None:
         if self.value_search is not None:
             return self.value_search(source, predicate)
         assert self.value_lookup is not None
@@ -642,9 +686,9 @@ class _Grounder:
 
     def _known_values(
         self, source: SourceColumn, column: Column, predicate: Predicate
-    ) -> tuple[list[str] | None, bool, Issue | None]:
-        """The values to compare with, whether they may be only some of the column's values, and an issue
-        when the callback failed."""
+    ) -> tuple[list[str] | ValueSignal | None, bool, Issue | None]:
+        """The values to compare with (or :data:`EMPTY_COLUMN`), whether they may be only some of the column's
+        values, and an issue when the callback failed."""
         if column.values is not None:
             return [str(v) for v in column.values if v is not None], False, None
         if self.value_lookup is None and self.value_search is None:
@@ -677,7 +721,10 @@ class _Grounder:
                         ),
                     )
                 return None, partial, None
-            self.cache[key] = None if found is None else [str(v) for v in found if v is not None]
+            if found is None or isinstance(found, ValueSignal):
+                self.cache[key] = found
+            else:
+                self.cache[key] = [str(v) for v in found if v is not None]
         return self.cache[key], partial, None
 
     def check(self, reference: ColumnReference) -> list[Issue]:
@@ -706,6 +753,9 @@ class _Grounder:
                 issues.append(issue)
             if values is None:
                 return issues
+            if values is ValueSignal.EMPTY_COLUMN:
+                issues.append(self._unverified(reference, predicate, source))
+                return issues
             partial = partial or from_search
             transformed = values
             for function in predicate.functions:
@@ -713,14 +763,36 @@ class _Grounder:
             candidates.append((source, list(dict.fromkeys(transformed))))
 
         case_insensitive = predicate.operator == "ILIKE" or self.dialect in CASE_INSENSITIVE_COLLATION_DIALECTS
+        literals = list(dict.fromkeys(predicate.string_values))
         unmatched = [
             literal
-            for literal in dict.fromkeys(predicate.string_values)
+            for literal in literals
             if not any(self._matches(literal, predicate, values, case_insensitive) for _, values in candidates)
         ]
         if unmatched:
-            issues.append(self._issue(reference, predicate, candidates, unmatched, partial))
+            detail = _value_detail(
+                reference, predicate, [source for source, _ in candidates], literals, missing=unmatched
+            )
+            issues.append(self._issue(reference, predicate, candidates, detail, partial))
         return issues
+
+    @staticmethod
+    def _unverified(reference: ColumnReference, predicate: Predicate, source: SourceColumn) -> Issue:
+        literals = list(dict.fromkeys(predicate.string_values))
+        target = f"`{source.qualified_name}`"
+        for function in predicate.functions:
+            target = f"{function}({target})"
+        one = len(literals) == 1
+        return Issue(
+            code=IssueCode.UNVERIFIED_VALUE,
+            message=f"In {_where(reference)}, {target} is compared with {_quote_values(literals)}, but the column "
+            f"has no data to check {'it' if one else 'them'} against (it is empty or holds only NULL), so "
+            f"{'it was' if one else 'they were'} not checked.",
+            severity=Severity.WARNING,
+            identifier=source.qualified_name,
+            location=_location(reference),
+            value_detail=_value_detail(reference, predicate, [source], literals),
+        )
 
     @staticmethod
     def _matches(literal: str, predicate: Predicate, values: list[str], case_insensitive: bool) -> bool:
@@ -737,9 +809,10 @@ class _Grounder:
         reference: ColumnReference,
         predicate: Predicate,
         candidates: list[tuple[SourceColumn, list[str]]],
-        unmatched: list[str],
+        detail: ValueDetail,
         partial: bool,
     ) -> Issue:
+        unmatched = list(detail.missing)
         location = _location(reference)
         clause = _where(reference)
         names = [source.qualified_name for source, _ in candidates]
@@ -749,11 +822,16 @@ class _Grounder:
         all_values = list(dict.fromkeys(v for _, values in candidates for v in values))
         suggestions: list[str] = []
         hints = []
+        listed_already = {literal.casefold() for literal in detail.found}
+        misspelled = False
         for literal in unmatched:
             found = suggest_values(literal, all_values)
             suggestions.extend(s for s in found if s not in suggestions)
             if found:
                 hints.append(f"for '{literal}' did you mean {' or '.join(repr(s) for s in found)}?")
+            # A close match that the list does not already hold suggests a misspelling rather than a deliberate
+            # extra value.
+            misspelled = misspelled or any(s.casefold() not in listed_already for s in found)
         pattern = predicate.operator in _PATTERN_OPERATORS
         listed = _quote_values(unmatched)
         one = len(unmatched) == 1
@@ -774,14 +852,32 @@ class _Grounder:
             what = (
                 f"{listed}, which is not one of its values" if one else (f"{listed}, which are not among its values")
             )
-        effect = (
-            " so the condition excludes nothing"
-            if predicate.negated or predicate.operator in ("!=", "IS DISTINCT FROM")
-            else " so the query will return no rows for it"
-        )
+        severity = Severity.ERROR
+        if detail.negated:
+            effect = " so the condition excludes nothing"
+        elif detail.partial_in_list:
+            # Other literals of the list match, so the comparison still selects rows: an extra value listed
+            # for data that may appear later is common in correct queries and is only a note, unless it looks
+            # like a misspelling of a value the list does not hold.
+            others = _quote_values(detail.found)
+            effect = (
+                f" but the other values in the list ({others}) match, so the query still returns rows for them"
+                if detail.context is ValueContext.FILTER
+                else f" but the other values in the list ({others}) match, so the comparison is still true for them"
+            )
+            if not misspelled:
+                severity = Severity.WARNING
+        elif detail.context is ValueContext.CASE:
+            effect = " so that CASE condition is never true for it"
+        elif detail.context is ValueContext.EXPRESSION:
+            effect = " so the comparison is never true for it"
+        else:
+            effect = " so the query will return no rows for it"
         message = f"In {clause}, {target} is compared with {what},{effect}."
         if hints:
             message += " " + " ".join(hint[0].upper() + hint[1:] for hint in hints)
+        if severity is Severity.WARNING:
+            message += f" This is fine if {'it is' if one else 'they are'} listed on purpose."
         if partial:
             if not all_values:
                 message += (
@@ -808,7 +904,39 @@ class _Grounder:
         return Issue(
             code=IssueCode.UNKNOWN_VALUE,
             message=message,
+            severity=severity,
             identifier=names[0] if len(names) == 1 else ", ".join(names),
             location=location,
             suggestions=tuple(suggestions),
+            value_detail=detail,
         )
+
+
+def _is_negated(predicate: Predicate) -> bool:
+    """True when the comparison excludes the rows that match: ``!=``, ``NOT IN``, ``NOT LIKE`` and so on, but
+    not ``NOT (x != 'a')``."""
+    return predicate.negated != (predicate.operator in ("!=", "IS DISTINCT FROM"))
+
+
+def _value_detail(
+    reference: ColumnReference,
+    predicate: Predicate,
+    sources: Sequence[SourceColumn],
+    literals: Sequence[str],
+    missing: Sequence[str] = (),
+) -> ValueDetail:
+    if predicate.in_case:
+        context = ValueContext.CASE
+    elif reference.usage in PREDICATE_USAGES:
+        context = ValueContext.FILTER
+    else:
+        context = ValueContext.EXPRESSION
+    return ValueDetail(
+        columns=tuple(source.qualified_name for source in sources),
+        operator=predicate.operator,
+        negated=_is_negated(predicate),
+        context=context,
+        literals=tuple(literals),
+        missing=tuple(missing),
+        found=tuple(literal for literal in literals if literal not in missing) if missing else (),
+    )

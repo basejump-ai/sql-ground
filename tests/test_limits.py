@@ -76,6 +76,18 @@ def test_values_unnest_and_table_functions_are_untraceable() -> None:
         assert {ref.unresolved for ref in analyze(sql, "postgres").filters()} == {"untraceable"}
 
 
+def test_lateral_limits_are_untraceable(sales_schema: Schema) -> None:
+    inner = "(SELECT o.status, c.tier FROM sales.orders o WHERE o.customer_id = c.id)"
+    # A lateral's column list (qualify does not apply it to a lateral), and a lateral column that is a column of
+    # a FROM item before it, are not traced.
+    for sql, name in [
+        (f"SELECT l.s FROM sales.customers c, LATERAL {inner} AS l(s, t) WHERE l.s = 'x'", "l.s"),
+        (f"SELECT l.tier FROM sales.customers c, LATERAL {inner} l WHERE l.tier = 'x'", "l.tier"),
+    ]:
+        refs = [ref for ref in analyze(sql, "postgres", sales_schema).columns if ref.sql == name]
+        assert refs and {ref.unresolved for ref in refs} == {"untraceable"}
+
+
 def test_pivot_output_columns_are_untraceable() -> None:
     sql = "SELECT * FROM (SELECT region, amount FROM sales.orders) PIVOT (SUM(amount) FOR region IN ('CA', 'TX'))"
     lineage = analyze(sql, "snowflake")

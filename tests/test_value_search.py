@@ -9,8 +9,20 @@ from typing import Any
 
 import pytest
 
-from sql_ground import Guardrails, IssueCode, Predicate, Schema, Severity, SourceColumn, check, fuzzy_pattern
-from sql_ground.validate import validate
+from sql_ground import (
+    EMPTY_COLUMN,
+    Guardrails,
+    IssueCode,
+    Predicate,
+    Schema,
+    Severity,
+    SourceColumn,
+    ValueContext,
+    check,
+    fuzzy_pattern,
+)
+from sql_ground.validate import ValueSignal, validate
+from tests.conftest import DIALECTS
 
 SCHEMA = Schema.from_dict(
     {"schemas": {"crm": {"tables": {"leads": {"columns": {"id": "integer", "company": "text", "country": "text"}}}}}}
@@ -264,3 +276,71 @@ def test_many_search_results_are_sampled() -> None:
         max_listed_values=2,
     )
     assert message.endswith("Here are 2 of the 4 values found; match their format: 'Acme Corp', 'ACME Inc.'.")
+
+
+# A column with no data to check against
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+@pytest.mark.parametrize("form", ["search", "lookup"])
+def test_empty_column_signal_gives_an_unverified_note(form: str, dialect: str) -> None:
+    calls: list[str] = []
+
+    def lookup(column: SourceColumn) -> ValueSignal:
+        calls.append(column.column)
+        return EMPTY_COLUMN
+
+    options: dict[str, Any] = (
+        {"value_search": lambda column, predicate: EMPTY_COLUMN} if form == "search" else {"value_lookup": lookup}
+    )
+    sql = "SELECT id FROM crm.leads WHERE company IN ('Acme', 'Globex') AND country != 'Narnia'"
+    result = validate(sql, dialect, SCHEMA, **options)
+    assert result.ok
+    assert result.feedback(include_warnings=False) == ""
+    assert result.codes() == [IssueCode.UNVERIFIED_VALUE, IssueCode.UNVERIFIED_VALUE]
+    first, second = result.issues
+    assert first.severity is Severity.WARNING
+    assert first.identifier == "crm.leads.company" and first.location == "WHERE"
+    assert first.message == (
+        "In WHERE, `crm.leads.company` is compared with 'Acme', 'Globex', but the column has no data to check them "
+        "against (it is empty or holds only NULL), so they were not checked."
+    )
+    assert first.value_detail is not None
+    assert first.value_detail.literals == ("Acme", "Globex")
+    assert (first.value_detail.missing, first.value_detail.found) == ((), ())
+    assert first.value_detail.context is ValueContext.FILTER
+    assert second.value_detail is not None and second.value_detail.negated
+    assert second.message.endswith("so it was not checked.")
+    if form == "lookup":
+        assert calls == ["company", "country"]
+
+
+def test_empty_column_is_distinct_from_values_that_do_not_match() -> None:
+    # The column has values, and the literal is not among them: still an error.
+    [issue] = validate(
+        "SELECT id FROM crm.leads WHERE company = 'Umbrella'", "postgres", SCHEMA, value_lookup=lambda c: COMPANIES
+    ).issues
+    assert issue.code is IssueCode.UNKNOWN_VALUE and issue.severity is Severity.ERROR
+
+
+def test_none_and_empty_lists_keep_their_meaning() -> None:
+    sql = "SELECT id FROM crm.leads WHERE company = 'Umbrella'"
+    assert validate(sql, "postgres", SCHEMA, value_search=lambda c, p: None).issues == []
+    assert validate(sql, "postgres", SCHEMA, value_lookup=lambda c: None).issues == []
+    # An empty list still means nothing in the column matches (search) or the column has no values (lookup).
+    assert validate(sql, "postgres", SCHEMA, value_search=lambda c, p: []).codes() == [IssueCode.UNKNOWN_VALUE]
+    assert validate(sql, "postgres", SCHEMA, value_lookup=lambda c: []).codes() == [IssueCode.UNKNOWN_VALUE]
+
+
+def test_one_empty_branch_of_a_union_is_unverified() -> None:
+    sql = (
+        "SELECT x FROM (SELECT company AS x FROM crm.leads UNION ALL SELECT country FROM crm.leads) u "
+        "WHERE x = 'Umbrella'"
+    )
+
+    def search(column: SourceColumn, predicate: Predicate) -> list[str] | ValueSignal:
+        return EMPTY_COLUMN if column.column == "country" else COMPANIES
+
+    result = validate(sql, "postgres", SCHEMA, value_search=search)
+    assert result.codes() == [IssueCode.UNVERIFIED_VALUE]
+    assert result.issues[0].identifier == "crm.leads.country"
