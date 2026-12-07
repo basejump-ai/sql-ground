@@ -316,6 +316,13 @@ The SQL query has 4 problems. Fix every one and write the whole query again.
 
 While a table is unknown, columns that might belong to it are not reported, to keep the feedback focused.
 
+An unqualified name is resolved the way the database does. An `ORDER BY` key that is just a name (or a
+position) means the output column of that name first, so `SELECT c.id ... ORDER BY id` is not ambiguous even
+when several joined tables have `id`. Elsewhere, including `ORDER BY` expressions such as `id + 1`, `GROUP BY`
+and `HAVING`, names read the input columns first and the example above is still reported. BigQuery is the
+exception: there a `SELECT`-list alias, including a column's implicit one, overrides `FROM` columns throughout
+`ORDER BY`, `GROUP BY` and `HAVING` (outside aggregate arguments).
+
 `validate(sql, dialect, schema, *, value_lookup=None, value_search=None, check_values=True,
 max_listed_values=50, reject_star=False, auto_quote=True, max_query_length=None)` returns a `CheckResult`. Each `Issue` has a `code`, a `message` written for the LLM, a `severity` (`error` or
 `warning`; only errors make `ok` false), an `identifier`, a `location` (`SELECT`, `WHERE`, `JOIN`, `FROM`, ...)

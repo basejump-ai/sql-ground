@@ -7,7 +7,7 @@ from collections.abc import Iterable
 import pytest
 
 from sql_ground import IssueCode, Schema, Severity
-from sql_ground.lineage import SourceColumn
+from sql_ground.lineage import SourceColumn, Usage
 from sql_ground.validate import suggest_values, validate
 from tests.conftest import DIALECTS
 
@@ -401,3 +401,115 @@ def test_without_auto_quote_nothing_is_rewritten_or_skipped(sales_schema: Schema
     broken = validate("SELEC id FRM t", "postgres", sales_schema, auto_quote=False, reject_star=True)
     assert broken.codes() == [IssueCode.UNANALYSABLE]
     assert broken.corrected_sql is None and broken.correction_skipped is None
+
+
+# Output column names in ORDER BY, GROUP BY and HAVING. Both sales.orders and sales.customers have `id`.
+
+_JOIN = "FROM sales.orders o JOIN sales.customers c ON o.customer_id = c.id"
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+@pytest.mark.parametrize(
+    "sql",
+    [
+        pytest.param(f"SELECT c.id, c.name {_JOIN} ORDER BY id", id="output-name"),
+        pytest.param(
+            f"SELECT c.id, c.name, COUNT(o.id) AS n {_JOIN} GROUP BY c.id, c.name ORDER BY id", id="group-by"
+        ),
+        pytest.param(f"SELECT c.id AS id, c.name {_JOIN} ORDER BY id", id="alias-same-name"),
+        pytest.param(f"SELECT o.amount AS id {_JOIN} ORDER BY id", id="alias-other-name"),
+        pytest.param(f"SELECT c.id, c.name {_JOIN} ORDER BY 1", id="position"),
+        pytest.param(f"SELECT c.id, COUNT(o.id) AS n {_JOIN} GROUP BY c.id ORDER BY 1", id="position-group-by"),
+        pytest.param(f"SELECT DISTINCT c.id, c.name {_JOIN} ORDER BY id", id="distinct"),
+        pytest.param(f"SELECT c.id, c.name {_JOIN} ORDER BY id DESC NULLS LAST, name", id="desc-nulls-last"),
+        pytest.param(f"SELECT c.id, c.id {_JOIN} ORDER BY id", id="same-column-twice"),
+        pytest.param(f"WITH t AS (SELECT c.id, c.name {_JOIN} ORDER BY id LIMIT 5) SELECT t.id FROM t", id="cte"),
+        pytest.param(f"SELECT x.id FROM (SELECT c.id, c.name {_JOIN} ORDER BY id LIMIT 5) x", id="subquery"),
+        pytest.param(f"SELECT c.id {_JOIN} UNION ALL SELECT o.id FROM sales.orders o ORDER BY id", id="union"),
+        pytest.param(f"SELECT c.id {_JOIN} UNION ALL SELECT o.id {_JOIN} ORDER BY 1", id="union-position"),
+    ],
+)
+def test_order_by_output_column_is_not_ambiguous(sql: str, dialect: str, sales_schema: Schema) -> None:
+    # A bare name or position in ORDER BY names an output column before an input column, in every dialect.
+    result = validate(sql, dialect, sales_schema)
+    assert result.ok, result.feedback()
+    assert result.issues == []
+
+
+def test_order_by_output_column_is_traced_to_its_projection(sales_schema: Schema) -> None:
+    lineage = validate(f"SELECT c.id, c.name {_JOIN} ORDER BY id", "postgres", sales_schema).lineage
+    assert lineage is not None
+    [ref] = [ref for ref in lineage.columns if ref.usage is Usage.ORDER_BY]
+    assert ref.sql == "id"
+    assert [s.qualified_name for s in ref.sources] == ["sales.customers.id"]
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+@pytest.mark.parametrize(
+    ("sql", "location"),
+    [
+        pytest.param(f"SELECT c.name {_JOIN} ORDER BY id", "ORDER BY", id="not-an-output"),
+        pytest.param(f"SELECT o.id, c.id {_JOIN} ORDER BY id", "ORDER BY", id="two-outputs"),
+        pytest.param(f"SELECT c.id {_JOIN} ORDER BY COUNT(id)", "ORDER BY", id="inside-aggregate"),
+        pytest.param(
+            f"SELECT c.id, COUNT(o.id) AS n {_JOIN} GROUP BY c.id HAVING COUNT(id) > 1",
+            "HAVING",
+            id="having-aggregate",
+        ),
+        pytest.param(f"SELECT c.id, MAX(c.name) OVER (ORDER BY id) AS m {_JOIN}", "SELECT", id="window-order-by"),
+    ],
+)
+def test_ambiguous_order_by_is_still_reported(sql: str, location: str, dialect: str, sales_schema: Schema) -> None:
+    result = validate(sql, dialect, sales_schema)
+    assert IssueCode.AMBIGUOUS_COLUMN in result.codes(), result.feedback()
+    assert location in [issue.location for issue in result.issues if issue.code is IssueCode.AMBIGUOUS_COLUMN]
+
+
+@pytest.mark.parametrize("dialect", [d for d in DIALECTS if d != "bigquery"])
+@pytest.mark.parametrize(
+    ("sql", "location"),
+    [
+        # An ORDER BY expression reads input columns (Postgres; T-SQL does not see aliases in expressions).
+        pytest.param(f"SELECT c.id, c.name {_JOIN} ORDER BY id + 1", "ORDER BY", id="order-by-expression"),
+        pytest.param(f"SELECT c.id {_JOIN} ORDER BY -id", "ORDER BY", id="order-by-negation"),
+        # GROUP BY prefers input columns (Postgres, MySQL, Snowflake) or sees no aliases (T-SQL, Trino).
+        pytest.param(f"SELECT c.id, COUNT(o.id) AS n {_JOIN} GROUP BY id", "GROUP BY", id="group-by"),
+        # HAVING reads input columns.
+        pytest.param(f"SELECT c.id, COUNT(o.id) AS n {_JOIN} GROUP BY c.id HAVING id > 1", "HAVING", id="having"),
+    ],
+)
+def test_input_column_clauses_stay_ambiguous(sql: str, location: str, dialect: str, sales_schema: Schema) -> None:
+    [issue] = validate(sql, dialect, sales_schema).issues
+    assert issue.code is IssueCode.AMBIGUOUS_COLUMN
+    assert issue.location == location
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        pytest.param(f"SELECT c.id, c.name {_JOIN} ORDER BY id + 1", id="order-by-expression"),
+        pytest.param(f"SELECT c.id, COUNT(o.id) AS n {_JOIN} GROUP BY id", id="group-by"),
+        pytest.param(f"SELECT c.id, COUNT(o.id) AS n {_JOIN} GROUP BY c.id HAVING id > 1", id="having"),
+    ],
+)
+def test_bigquery_aliases_override_input_columns(sql: str, sales_schema: Schema) -> None:
+    # BigQuery: "If a query contains aliases in the SELECT clause, those aliases override names in the
+    # corresponding FROM clause" in GROUP BY, ORDER BY and HAVING; a column path's implicit alias is its name.
+    result = validate(sql, "bigquery", sales_schema)
+    assert result.ok, result.feedback()
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_union_order_by_unknown_name_is_reported(dialect: str, sales_schema: Schema) -> None:
+    sql = f"SELECT c.id {_JOIN} UNION ALL SELECT o.id FROM sales.orders o ORDER BY name"
+    assert IssueCode.UNKNOWN_COLUMN in validate(sql, dialect, sales_schema).codes()
+
+
+def test_order_by_output_column_keeps_its_spelling_checked() -> None:
+    # Postgres folds ORDER BY Id to id, which matches neither the output column "Id" nor an input column; the
+    # name is resolved as the projected column, so auto-quoting still corrects it.
+    schema = Schema.from_dict(CASE_SCHEMA)
+    sql = 'SELECT a."Id" FROM app."Accounts" a JOIN app."Accounts" b ON a.plan = b.plan ORDER BY Id'
+    result = validate(sql, "postgres", schema)
+    assert result.corrected_sql == sql.replace("ORDER BY Id", 'ORDER BY "Id"')
+    assert validate(sql, "postgres", schema, auto_quote=False).codes() == [IssueCode.IDENTIFIER_CASE]
