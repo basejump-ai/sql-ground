@@ -31,7 +31,7 @@ from sql_ground.security import check_security, ensure_read_only
 from sql_ground.validate import EMPTY_COLUMN, ValueLookup, ValueSearch, ValueSignal, fuzzy_pattern
 from sql_ground.validate import validate as validate_sql
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "EMPTY_COLUMN",
